@@ -189,8 +189,9 @@ advance base.txt
 newhead; green; echo 'cmd: PYTHONPATH=scripts bash scripts/verify.sh = 0' >> "$S/T-1.cloud.verdict"
 git -C "$PAPERCLIP_PROJECT" rev-parse origin/main~1 > "$S/T-1.base"; echo https://example/pr/1 > "$DIR/open-pr"
 r=$(CODE_MOVED=1 PRS="1 OPEN false" run)
-check "main moved, no interaction -> 0 on the cloud gate" "$r" 0
-check "  no local gate" "$(( $(called hook) + $(called gate) ))" 0
+check "main moved, no interaction -> 0" "$r" 0
+check "  the local hook gates the synced head despite the verdict" "$(called "hook $(git -C "$WT" rev-parse HEAD)")" 1
+check "  status does not credit the cloud gate" "$(grep -c '^status cargo .*green in the cloud verify' "$CALLS")" 0
 
 echo "a local gate draws on the landing pool"
 stub gate "echo \"gate \$VERIFY_SEM_DIR \$VERIFY_SEM_SLOTS\" >> $CALLS"

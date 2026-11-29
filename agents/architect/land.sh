@@ -160,11 +160,18 @@ if [ "$old" != "$main" ]; then
   # or past the freshness cap. Say which: the cap lands an unbuilt advance.
   if "$FRESHNESS" "$old" "$main"; then
     note="cargo green on an older main; rebased onto main unbuilt (freshness cap)"
-    cloud_gate=""
     say "FRESHNESS CAP HIT: landing on ${main:0:9} without re-verifying the latest advance"
   else
     note="cargo green; main advanced since, sharing no file, data directory, data reader or symbol with this branch"
   fi
+  # The cloud verdict's verify.sh judged the branch on the old main, so it cannot
+  # stand in for the gate on the head this sync just made. The "shares nothing"
+  # check above decides only whether cargo must run again, and it reads paths and
+  # Rust symbols. It cannot see a data record authoring a variant main just
+  # deleted, a stale allowlist line, or a guard main's advance tightened. Each of
+  # those landed on a cloud-gate push and broke main for every branch after it.
+  # The gate needs no cargo, so it runs on every synced head.
+  cloud_gate=""
 fi
 
 # The landing gate runs once. The project's pre-push hook is the same
