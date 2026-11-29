@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { OPERATOR_NOTES_MAX, OPERATOR_NOTE_MAX_CHARS, renderOperatorNotes } from "../services/operator-notes.js";
+import { OPERATOR_NOTES_MAX, OPERATOR_NOTE_MAX_CHARS, REWORK_MARKER, renderOperatorNotes } from "../services/operator-notes.js";
 
 const op = (body: string, createdAt: string) => ({ authorUserId: "local-operator", body, createdAt });
 const agent = (body: string, createdAt: string) => ({ authorUserId: null, body, createdAt });
@@ -31,6 +31,20 @@ describe("renderOperatorNotes", () => {
     const long = renderOperatorNotes([op(`do this ${"x".repeat(OPERATOR_NOTE_MAX_CHARS)}`, "2026-01-01T00:00:00Z")]);
     expect(long).toContain("do this");
     expect(long).toContain("[truncated]");
+  });
+
+  it("carries a pipeline rework ruling but no other agent comment", () => {
+    const out = renderOperatorNotes([
+      agent("Worker recovery: 1. Re-dispatching once.", "2026-01-01T00:00:00Z"),
+      agent(`${REWORK_MARKER} fold the two radius fields into one`, "2026-01-02T00:00:00Z"),
+    ]);
+    expect(out).toContain("fold the two radius fields into one");
+    expect(out).toContain("(pipeline rework)");
+    expect(out).not.toContain("Worker recovery");
+  });
+
+  it("does not carry an agent comment that only mentions the marker mid-body", () => {
+    expect(renderOperatorNotes([agent(`status: ${REWORK_MARKER} was sent earlier`, "2026-01-01T00:00:00Z")])).toBe("");
   });
 
   it("skips blank comments", () => {

@@ -220,6 +220,16 @@ A task whose body carries `Chain: <N> steps` is several dependent slices on one 
 
 **A step that is already satisfied still gets a commit:** `git commit --allow-empty` with the same two trailers and a message naming what you verified on `origin/main`. Do **not** write a `Worker verdict: no-op` line on a chain step. Coordinator reads that as the verdict for the whole task and closes it.
 
+## Rework rulings
+
+A note in your prompt headed `(pipeline rework)` opens with `Rework requested:`. It is a fix to work already on the branch, asked for because a verify or review found the branch wrong. **It outranks step selection.** On a chain task, do the rework instead of the next step, even when that next step is blocked. On any task, do it even when the description looks already done.
+
+1. **Check whether it is already done.** A rework is done when a commit on the branch with the `Stage: worker (rework)` trailer is newer than the note's timestamp (`git log origin/main..HEAD --format='%cI %(trailers:key=Stage,valueonly)'`). If so, ignore the note and go on as usual.
+2. **Otherwise do exactly what the note asks.** Work against the branch's existing commits, then commit with the `Stage: worker (rework)` trailer and no `Chain-step:` trailer. The rework repairs steps already taken; it is not a step of its own.
+3. **Stop after the rework commit.** The verify follows it.
+
+A note you cannot carry out (it needs a decision you lack, or it contradicts the branch) still gets a final message saying exactly why. Never exit silently. Without that message the pipeline only sees "no commit", and it re-dispatches you until it escalates.
+
 ## Committing your work
 
 Reached this step only because Step 0 passed — you are in the task
