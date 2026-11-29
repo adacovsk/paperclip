@@ -1629,10 +1629,15 @@ def sweep(api: Api, project: Path) -> None:
                 reworks[parent["id"]] = verify["id"]
                 ruling = (latest_body(api, verify).splitlines() or ["(no comment)"])[0]
                 # A wake fires on an assignee change: through null and back.
+                # The comment must open with the server's REWORK_MARKER
+                # (operator-notes.ts). That opening is what carries it into the
+                # Worker's prompt, since the Worker cannot read comments, and
+                # what tells the Worker to do this rework rather than the next
+                # chain step.
                 api.set_status(
                     parent, {"status": "todo", "assigneeAgentId": None},
-                    f"{verify['identifier']} was cancelled with no Worker commit since. "
-                    f"Back to the Worker for the rework it asked for:\n\n> {ruling}",
+                    f"Rework requested: {ruling}\n\n"
+                    f"{verify['identifier']} was cancelled for this rework, with no Worker commit since.",
                     f"rework  {parent['identifier']}: verify {verify['identifier']} cancelled; wake the Worker",
                 )
                 api.write("PATCH", f"/issues/{parent['id']}", {"assigneeAgentId": agents["Worker"]},
