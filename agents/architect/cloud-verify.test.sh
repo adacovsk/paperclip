@@ -702,6 +702,27 @@ accept AA-79;                                   check "edit to a renamed file th
 check "  ...for that reason (AA-79)" "$(why AA-79 'outside the task')" 1
 rm -f "$CLOUD_VERIFY_DIR"/AA-7[89].cloud.resolve
 
+# Main split the task's file into several beside it: the port lands in one of
+# them, which is in scope; a file the same commit added elsewhere is not.
+split_layout() {  # task: main dissolves src/a.rs into src/a_1.rs and src/a_2.rs
+  g checkout -q main; g rm -q src/a.rs
+  printf 'fn main_moved() {}\n' > "$R/src/a_1.rs"; printf 'fn other() {}\n' > "$R/src/a_2.rs"
+  mkdir -p "$R/lib"; printf 'fn elsewhere() {}\n' > "$R/lib/e.rs"
+  g add src/a_1.rs src/a_2.rs lib/e.rs; g commit -q -m split; g push -q origin main
+  ONTO="$(g rev-parse HEAD)"; g fetch -q origin
+  sed -i "s/^rebased-onto: .*/rebased-onto: $ONTO/" "$CLOUD_VERIFY_DIR/$1.cloud.verdict"
+  g checkout -q --detach "$ONTO"
+}
+setup_resolve AA-76; split_layout AA-76; commit src/a_2.rs "fn a2() {}" "task, ported into the split file"
+WORK="$(g rev-parse HEAD)"; publish AA-76
+accept AA-76;                                   check "port into a file main split the task's file into -> accepted" "$?" 0
+check "worktree moved to the ported work"       "$(g rev-parse HEAD)" "$WORK"
+setup_resolve AA-77; split_layout AA-77; commit src/a_2.rs "fn a2() {}" port; commit lib/e.rs "fn widened() {}" widen
+publish AA-77
+accept AA-77;                                   check "edit to a file the split added elsewhere -> rejected" "$?" 1
+check "  ...for that reason (AA-77)" "$(why AA-77 'outside the task')" 1
+rm -f "$CLOUD_VERIFY_DIR"/AA-7[67].cloud.resolve
+
 setup_resolve AA-84 "#[allow(dead_code)] fn a2() {}"; resolved "#[allow(dead_code)] fn a2() {}"; publish AA-84
 accept AA-84;                                   check "the task's own suppression is not charged to the VM -> accepted" "$?" 0
 
