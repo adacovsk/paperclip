@@ -673,12 +673,36 @@ accept_cloud_work() {
   # by commit, oldest first, not as one base..onto diff: a file main renamed
   # and then rewrote no longer looks like a rename end to end, and a file moved
   # twice has to be followed through each move.
+  #
+  # A split is followed too: a commit that deletes one of the task's files and
+  # adds files in the same directory has dissolved it into them (one data file
+  # laid out as one file per level). git may report no rename, or a rename to
+  # whichever successor kept the most of the old content, so a rename in a
+  # commit that also adds siblings is read as the same split. Each file that
+  # commit added beside the old one carries its scope; files it added elsewhere
+  # do not.
   if [ "$resolve" = 1 ]; then
-    local status old new
+    local status old new split_dirs="" added=""
+    flush_split() {
+      local d a
+      while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        while IFS= read -r a; do
+          [ -n "$a" ] && [ "$(dirname -- "$a")" = "$d" ] && task_files="$task_files"$'\n'"$a"
+        done <<< "$added"
+      done <<< "$split_dirs"
+      split_dirs=""; added=""
+    }
     while IFS=$'\t' read -r status old new; do
-      case "$status" in R*) ;; *) continue ;; esac
-      printf '%s\n' "$task_files" | grep -qxF -- "$old" && task_files="$task_files"$'\n'"$new"
-    done < <(git log --reverse -M --name-status --diff-filter=R --format= "$base..$from")
+      case "$status" in
+        COMMIT) flush_split ;;
+        R*) printf '%s\n' "$task_files" | grep -qxF -- "$old" \
+              && task_files="$task_files"$'\n'"$new" && split_dirs="$split_dirs"$'\n'"$(dirname -- "$new")" ;;
+        D) printf '%s\n' "$task_files" | grep -qxF -- "$old" && split_dirs="$split_dirs"$'\n'"$(dirname -- "$old")" ;;
+        A) added="$added"$'\n'"$old" ;;
+      esac
+    done < <(git log --reverse -M --name-status --diff-filter=RDA --format=tformat:COMMIT "$base..$from")
+    flush_split
   fi
   [ -f "$STATE_DIR/$TASK.cloud.main-repair" ] && repair=1
   [ -f "$STATE_DIR/$TASK.cloud.wide" ] && repair=1
