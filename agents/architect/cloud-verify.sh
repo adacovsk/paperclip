@@ -154,8 +154,12 @@ verify_prompt() {
    This box closes the task on that verdict, so name the commit only when its
    change covers the task's — a commit that merely touches the same file is a
    conflict to resolve, not a supersession.
-   Edit only files the task's own diff touched (plus the out-of-scope rules in
-   step 3); a resolution that needs any other file is a FAIL, not a widening.
+   Edit only files the task's own diff touched, or the files main moved one of
+   them to: its new path after a rename, or, when a main commit deleted it and
+   added files beside it in the same directory (one file split into several),
+   those added files. Porting the task's edit into the successor that now holds
+   it is in scope. Anything else follows the out-of-scope rules in step 3; a
+   resolution that needs any other file is a FAIL, not a widening.
    TASKHEAD=\$(git rev-parse HEAD)    (the resolved task commits on \$BASE)
    The task's files are: git diff --name-only \$BASE \$TASKHEAD"
     rebased_line="
