@@ -573,8 +573,11 @@ check_out_of_scope() {
     case "$OOS_CODES" in *" $code "*) ;; *) echo "code '$code' does not qualify"; return 1 ;; esac
     printf '%s\n' "$id" | grep -qxE '[A-Za-z_][A-Za-z0-9_]+' || { echo "'$id' is not an identifier"; return 1; }
     case "$RUST_KEYWORDS" in *" $id "*) echo "'$id' is a keyword"; return 1 ;; esac
+    # Not `grep -q`: it exits at the first match, the stages upstream die of
+    # SIGPIPE once the diff outgrows a pipe buffer, and pipefail reads that as
+    # "no match". A large task whose identifier changed early was refused every time.
     git diff -U0 "$base" "$lease" -- '*.rs' | grep -E '^[-+]' | grep -vE '^(\+\+\+|---) ' \
-      | grep -qw -- "$id" || { echo "'$id' is not on a line the task's diff changed"; return 1; }
+      | grep -w -- "$id" >/dev/null || { echo "'$id' is not on a line the task's diff changed"; return 1; }
     ids="$ids $id"
   done < <(printf '%s\n' "$body" | sed -n 's/^out-of-scope: *//p')
   [ -n "$ids" ] || { echo "undeclared"; return 1; }
