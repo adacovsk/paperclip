@@ -102,9 +102,13 @@ CLOUD_SESSION="${CLOUD_SESSION:-$(dirname "$0")/cloud-session.sh}"
 # arrive in bursts when a sweep launches twenty sessions within a few minutes, so
 # launches are spaced, and a session that never started is relaunched by this
 # watcher, with backoff, before it ever counts as a 99.
+# 30 s spacing and a 120 s backoff were not enough: one night logged about 150
+# sessions that never started against 22 that delivered, and every retry was one
+# more launch into the same burst. A twenty-session sweep now spreads over half
+# an hour, and a refused start waits 5, 10, then 15 minutes for the limit to clear.
 START_RETRIES="${CLOUD_VERIFY_START_RETRIES:-3}"
-START_BACKOFF="${CLOUD_VERIFY_START_BACKOFF:-120}"
-LAUNCH_SPACING="${CLOUD_VERIFY_LAUNCH_SPACING:-30}"
+START_BACKOFF="${CLOUD_VERIFY_START_BACKOFF:-300}"
+LAUNCH_SPACING="${CLOUD_VERIFY_LAUNCH_SPACING:-90}"
 
 die() { printf 'cloud-verify: %s\n' "$*" >&2; exit "${2:-96}"; }
 
