@@ -2117,8 +2117,11 @@ DEPENDENCY_BUMP = re.compile(r"^Verify: dependency bump\b")
 #: detached rather than inside a sweep the server kills at 600 s: a gate that
 #: outran a sweep's timeout was killed before its push, every sweep, and the
 #: green landings queued behind it waited on it. Each landing runs its own
-#: verify, so only this many run at once on the shared box.
-LAND_MAX_RUNNING = int(os.environ.get("DISPATCH_LAND_MAX_RUNNING", "2"))
+#: verify, so only this many run at once on the shared box. Two was too few:
+#: a gate takes 10-20 minutes, and fifteen green verifies queued behind two
+#: landings for hours while their PRs sat as drafts. Four keeps that queue
+#: short without running a gate per core beside the builds.
+LAND_MAX_RUNNING = int(os.environ.get("DISPATCH_LAND_MAX_RUNNING", "4"))
 #: A land.sh still running after this long is hung, not slow; it is killed and
 #: the next sweep starts the landing again.
 LAND_STALE_S = int(os.environ.get("DISPATCH_LAND_STALE_S", "1800"))
