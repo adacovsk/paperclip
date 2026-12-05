@@ -600,6 +600,14 @@ declare_oos AA-49 "src/b.rs E0004 Added -- non-exhaustive patterns"
 declare_oos AA-49 "README E0004 Added -- non-exhaustive patterns"
 accept AA-49;                                   check "non-Rust out-of-scope file -> rejected" "$?" 1
 
+# The identifier is on the task diff's first line, and the diff is far past a
+# pipe buffer: a reader that stops at the first match must not turn the rest of
+# the pipeline's SIGPIPE into "not on a line the task's diff changed".
+BIG_TASK="    Added,$(printf '\nfn filler_%05d_padding_padding_padding_padding() {}' $(seq 3000))"
+setup AA-50 "$BIG_TASK"; sed_commit src/b.rs "$ADD_ARM" arm; publish AA-50
+declare_oos AA-50 "src/b.rs E0004 Added -- non-exhaustive patterns: \`Kind::Added\` not covered"
+accept AA-50;                                   check "declared fix tied to a >64 KiB task diff -> accepted" "$?" 0
+
 echo "main-repair tasks: base breakage outside the task is in scope:"
 repair() { : > "$CLOUD_VERIFY_DIR/$1.cloud.main-repair"; }
 
