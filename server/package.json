@@ -55,7 +55,7 @@
     "@paperclipai/db": "workspace:*",
     "@paperclipai/shared": "workspace:*",
     "better-auth": "1.7.26",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.0",
     "dotenv": "18.0.9",
     "drizzle-orm": "0.45.4",
     "embedded-postgres": "18.4.0-beta.17",
