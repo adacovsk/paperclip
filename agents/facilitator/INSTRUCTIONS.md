@@ -6,6 +6,8 @@ Working dir: `$PAPERCLIP_REPO`.
 
 When this agent runs is stated once, in the project's `CLAUDE.md` ("Agent Pipeline"). One routine, all steps, no early exit.
 
+**A `Timeout:` task is the one other assignment, and it runs §2c alone**, not the sweep. The Dispatcher's sweep files it when a Worker run hits its timeout; it wakes you on assignment.
+
 ## Sweep
 
 Every `GET /issues?…` below is shorthand for `GET /api/issues?…`.
@@ -66,6 +68,22 @@ Detection is mechanical (the same script and report). An agent with `queued` > 0
 - **Do not toggle the assignee.** That mints another queued run behind the same blockage. The state that proves the wedge is in the database: a backend `idle in transaction` on the per-agent advisory lock. Clearing it takes a server restart, and **you do not restart the server**, since a restart kills every live run, this one included.
 - **Say how long it has lasted.** Two guards should keep this short: `AGENT_START_LOCK_MAX_HOLD_MS` (5 min default) and `PAPERCLIP_IDLE_IN_TRANSACTION_TIMEOUT_MS` (2 min default). A wedge lasting materially longer than either means one of them is disabled or ineffective; say so on the filed issue.
 - **If the wedged agent is the Dispatcher, the script cannot see it.** It runs inside the Dispatcher's sweep. A stale report `at` is how this shows up, so check `GET /api/live-runs` by hand in that case.
+
+### 2c. Worker timeouts (`Timeout: <task> (run <id>)`)
+
+A Worker run that hits its timeout is not re-queued. The Dispatcher's sweep (`mechanical.py`, `timeoutsRouted` in the report) commits whatever the run left uncommitted on the task's branch as a `wip:` commit, holds the task `until_merge` on a `Timeout:` child, and assigns that child to you. A plain re-queue sent the same oversized task into the same wall two and three times, each run's leftovers blocking the next. A task's **second** timeout skips you: the sweep holds it for the Planner to split.  <!-- privacy-ok: paperclip's own script, not a project file -->
+
+Read the run, then decide. The log is `GET /api/heartbeat-runs/<runId>/log?offset=<n>&limitBytes=<n>` (NDJSON chunks, `endOffset` in the reply); read its last ~200 KB first, which is where the run hit the wall. `git -C .paperclip/worktrees/<task> log --stat origin/main..` shows what reached the branch.
+
+| What the run was doing | Route |
+|---|---|
+| **Steady progress, out of time**: editing file after file, the remaining scope still large | **Too big.** Replace the task's hold with `{"kind": "planner", "note": "split: <what is done, what remains, where the natural cut is>"}`. The Planner splits it into a chain. |
+| **Stalled**: one command hung for most of the run, a retry loop, re-reading the same file, an unbounded search | **Stalled.** File or comment on the `[class:<mechanism>]` filing for the cause (§Filing; to the Planner when it is an instruction, the operator when it is the platform). Then re-dispatch. |
+| **Nearly done**: the last edits made, validating or writing its comment | **Re-dispatch.** The `wip:` commit carries the work; the next run finishes it. |
+
+- **Write the task's new hold before closing the child.** Closing it releases an `until_merge` hold still naming it, and that release is the re-dispatch: for *Too big* the planner hold must already have replaced it.
+- **Comment the evidence on the task**: the last few tool calls, what the run had done, the route and why. The next reader (the Planner splitting it, or the next Worker run) starts from that comment.
+- **Close the `Timeout:` child `done`** with the route as its comment. Do not touch the `wip:` commit: the branch is the task's, and only its pipeline stages amend it.
 
 ### 3. Run productivity
 
@@ -207,7 +225,7 @@ Comment one summary on the routine task: main's nightly check first when it is r
 
 ## Common failure modes
 
-Permission blocks → check `dangerouslySkipPermissions`. Missing `paperclip` skill → file it to the Planner (instructions) or the operator (adapter env, `packages/adapters/claude-local/src/`). Timeouts → raise `timeoutSec`/`maxTurnsPerRun`. Stuck loops → read transcripts, file the triggering instruction to the Planner. Stale tasks on terminated agents → reassign. Missed assignment wake (assigned task, no live run, esp. `in_review` Review/Verify stages) → re-fire via the §2a assignee toggle (null → agent); a same-agent re-set or a bare comment is a no-op. Short-circuit (succeed, no tool calls) → rotation policy didn't fire, file bug. Comment-without-PATCH → PATCH on behalf, file fix.
+Permission blocks → check `dangerouslySkipPermissions`. Missing `paperclip` skill → file it to the Planner (instructions) or the operator (adapter env, `packages/adapters/claude-local/src/`). Worker timeouts → §2c, never a raised `timeoutSec`: a run stalled or oversized wastes a longer budget the same way. Stuck loops → read transcripts, file the triggering instruction to the Planner. Stale tasks on terminated agents → reassign. Missed assignment wake (assigned task, no live run, esp. `in_review` Review/Verify stages) → re-fire via the §2a assignee toggle (null → agent); a same-agent re-set or a bare comment is a no-op. Short-circuit (succeed, no tool calls) → rotation policy didn't fire, file bug. Comment-without-PATCH → PATCH on behalf, file fix.
 
 ## Authority
 
@@ -224,4 +242,4 @@ Permission blocks → check `dangerouslySkipPermissions`. Missing `paperclip` sk
 
 ## Finish
 
-PATCH the routine task to `done` with the summary comment. No subtasks unless filing a config bug.
+PATCH the routine task to `done` with the summary comment. No subtasks unless filing a config bug. A `Timeout:` task closes `done` as §2c says, without a sweep.

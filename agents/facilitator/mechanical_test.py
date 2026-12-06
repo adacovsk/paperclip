@@ -750,3 +750,165 @@ class SweepStranded(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkerTimeouts(unittest.TestCase):
+    """A Worker run that times out is routed to a reader, its partial work kept."""
+
+    def run_(self, rid, issue, status="timed_out", agent="worker", hours_ago=1):
+        return {"id": rid, "agentId": agent, "status": status, "createdAt": iso(hours_ago + 0.75),
+                "startedAt": iso(hours_ago + 0.75), "finishedAt": iso(hours_ago),
+                "contextSnapshot": {"issueId": issue}}
+
+    def test_timeouts_are_grouped_by_issue_newest_first(self):
+        runs = [self.run_("r1", "i1", hours_ago=3), self.run_("r2", "i1"), self.run_("r3", "i2", agent="planner"),
+                self.run_("r4", "i3", status="succeeded")]
+        found = m.worker_timeouts(runs, {"worker"}, {}, NOW)
+        self.assertEqual({k: [r["id"] for r in v] for k, v in found.items()}, {"i1": ["r2", "r1"]})
+        self.assertEqual(m.worker_timeouts(runs, {"worker"}, {"r1": NOW, "r2": NOW}, NOW), {})
+
+    def test_a_later_run_does_not_settle_a_timeout(self):
+        runs = [self.run_("r1", "i1", hours_ago=3), self.run_("r2", "i1", status="succeeded", hours_ago=2)]
+        self.assertEqual(list(m.worker_timeouts(runs, {"worker"}, {}, NOW)), ["i1"])
+
+    def test_a_timeout_outside_the_window_is_left_alone(self):
+        self.assertEqual(m.worker_timeouts([self.run_("r1", "i1", hours_ago=30)], {"worker"}, {}, NOW), {})
+
+    def worktree(self, tmp, branch="task/AA-1"):
+        wt = Path(tmp, ".paperclip", "worktrees", "AA-1")
+        wt.mkdir(parents=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(wt), *a], check=True, capture_output=True)
+        git("init", "-q", "-b", branch)
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        Path(wt, "kept.rs").write_text("a\n")
+        Path(wt, "gone.rs").write_text("b\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "base")
+        return wt, git
+
+    def test_partial_work_is_committed_with_new_and_deleted_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wt, git = self.worktree(tmp)
+            Path(wt, "kept.rs").write_text("a2\n")
+            Path(wt, "gone.rs").unlink()
+            Path(wt, "new.rs").write_text("c\n")
+            sha = m.save_partial(Path(tmp), "AA-1", "run-12345678", False)
+            self.assertTrue(sha)
+            self.assertEqual(subprocess.run(["git", "-C", str(wt), "status", "--porcelain"],
+                                            capture_output=True, text=True).stdout, "")
+            files = subprocess.run(["git", "-C", str(wt), "show", "--name-status", "--format=%s", "HEAD"],
+                                   capture_output=True, text=True).stdout
+            self.assertIn("wip: partial work from timed-out run run-1234", files)
+            for line in ("M\tkept.rs", "D\tgone.rs", "A\tnew.rs"):
+                self.assertIn(line, files)
+
+    def test_a_clean_tree_or_a_foreign_branch_commits_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.worktree(tmp)
+            self.assertIsNone(m.save_partial(Path(tmp), "AA-1", "r", False))
+        with tempfile.TemporaryDirectory() as tmp:
+            wt, _ = self.worktree(tmp, branch="main")
+            Path(wt, "kept.rs").write_text("x\n")
+            self.assertIsNone(m.save_partial(Path(tmp), "AA-1", "r", False))
+        self.assertIsNone(m.save_partial(Path("/nonexistent"), "AA-1", "r", False))
+
+    class Api(FakeApi):
+        dry_run = False
+
+        def write(self, method, path, body, what):
+            self.calls.append((method, path, body))
+            return {"id": "c1", "identifier": "AA-9"} if method == "POST" else None
+
+    def test_a_first_timeout_is_held_on_a_facilitator_read(self):
+        api, issue = self.Api(), {"id": "i1", "identifier": "AA-1", "status": "in_progress"}
+        route = m.route_timeout(api, issue, self.run_("r1", "i1"), [], "facilitator", "abc123")
+        self.assertEqual(route, "facilitator")
+        (post, child), (patch, held) = [(c[1], c[2]) for c in api.calls]
+        self.assertEqual((post, child["parentId"], child["dedupeKey"], child["assigneeAgentId"]),
+                         ("/issues", "i1", "timeout", "facilitator"))
+        self.assertTrue(child["title"].startswith("Timeout: AA-1"))
+        self.assertIn("abc123", child["description"])
+        self.assertEqual((patch, held["hold"]["kind"], held["hold"]["blockers"]), ("/issues/i1", "until_merge", ["AA-9"]))
+
+    def test_a_second_timeout_goes_to_the_planner_to_split(self):
+        api, issue = self.Api(), {"id": "i1", "identifier": "AA-1", "status": "in_progress"}
+        earlier = [{"identifier": "AA-8", "title": "Timeout: AA-1 (run 00000000)"}, {"identifier": "AA-7", "title": "Review: AA-1"}]
+        self.assertEqual(m.route_timeout(api, issue, self.run_("r2", "i1"), earlier, "facilitator", None), "planner")
+        [(kind, ident, body, comment)] = api.calls
+        self.assertEqual((kind, ident, body["hold"]["kind"]), ("STATUS", "AA-1", "planner"))
+        self.assertIn("AA-8", comment)
+        self.assertNotIn("AA-7", comment)
+
+    def test_a_task_that_moved_on_is_not_routed(self):
+        class Api(self.Api):
+            def get(self, path):
+                return {"id": "i1", "identifier": "AA-1", "status": "in_review", "assigneeAgentId": "worker"}
+
+            def issues(self, **q):
+                return []
+        api = Api()
+        saved = m.TIMEOUTS_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                m.TIMEOUTS_FILE = Path(tmp, "t.json")
+                routed = m.handle_timeouts(api, Path(tmp), [self.run_("r1", "i1")], [], [{"name": "Worker", "id": "worker"}], NOW)
+                self.assertEqual((routed, api.calls), ([], []))
+                self.assertIn("r1", json.loads(m.TIMEOUTS_FILE.read_text()))
+        finally:
+            m.TIMEOUTS_FILE = saved
+
+    def test_one_failing_route_is_reported_and_retried_next_sweep(self):
+        class Api(self.Api):
+            def get(self, path):
+                return {"id": "i1", "identifier": "AA-1", "status": "in_progress", "assigneeAgentId": "worker"}
+
+            def issues(self, **q):
+                raise OSError("down")
+        saved = m.TIMEOUTS_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                m.TIMEOUTS_FILE = Path(tmp, "t.json")
+                routed = m.handle_timeouts(Api(), Path(tmp), [self.run_("r1", "i1")], [], [{"name": "Worker", "id": "worker"}], NOW)
+                self.assertIn("down", routed[0]["error"])
+                self.assertNotIn("r1", json.loads(m.TIMEOUTS_FILE.read_text()))
+        finally:
+            m.TIMEOUTS_FILE = saved
+
+    def test_a_task_with_a_retry_running_waits_for_the_next_sweep(self):
+        class Api(self.Api):
+            def get(self, path):
+                raise AssertionError("not read while a run is live")
+        saved = m.TIMEOUTS_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                m.TIMEOUTS_FILE = Path(tmp, "t.json")
+                live = [{"id": "r9", "status": "running", "contextSnapshot": {"issueId": "i1"}}]
+                routed = m.handle_timeouts(Api(), Path(tmp), [self.run_("r1", "i1")], live,
+                                           [{"name": "Worker", "id": "worker"}], NOW)
+                self.assertEqual(routed, [])
+                self.assertNotIn("r1", json.loads(m.TIMEOUTS_FILE.read_text()))
+        finally:
+            m.TIMEOUTS_FILE = saved
+
+    def test_a_task_still_held_after_its_retry_is_routed_once_for_all_its_timeouts(self):
+        class Api(self.Api):
+            def get(self, path):
+                return {"id": "i1", "identifier": "AA-1", "status": "in_progress", "assigneeAgentId": "worker"}
+
+            def issues(self, **q):
+                return []
+        saved = m.TIMEOUTS_FILE
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                m.TIMEOUTS_FILE = Path(tmp, "t.json")
+                api = Api()
+                runs = [self.run_("r1", "i1", hours_ago=3), self.run_("r2", "i1")]
+                roster = [{"name": "Worker", "id": "worker"}, {"name": "Facilitator", "id": "fac"}]
+                routed = m.handle_timeouts(api, Path(tmp), runs, [], roster, NOW)
+                self.assertEqual([(r["identifier"], r["run"], r["route"], r["timeouts"]) for r in routed],
+                                 [("AA-1", "r2", "facilitator", 2)])
+                self.assertEqual(set(json.loads(m.TIMEOUTS_FILE.read_text())), {"r1", "r2"})
+                self.assertEqual(m.handle_timeouts(api, Path(tmp), runs, [], roster, NOW), [])
+        finally:
+            m.TIMEOUTS_FILE = saved
