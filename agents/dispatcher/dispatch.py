@@ -1685,7 +1685,7 @@ def sweep(api: Api, project: Path) -> None:
             cancelled_prs.sweep(api, project, prs)
     # Before promotion, so a task parked here is a candidate this same sweep.
     with skip_unreachable("park-stranded-todos"):
-        park_stranded_todos(api)
+        park_stranded_todos(api, agents)
     released = promoted = judged = 0
     # A dedupe cut short may have left a hold on a duplicate it would have moved,
     # and releasing that hold frees its task early, so the release waits a sweep.
@@ -2685,34 +2685,41 @@ def sweep_issue_links(api: Api, project: Path, agents: dict) -> None:
     save_state("issue-links.json", {"at": time.time()}, api.dry_run)
 
 
-def stranded_todos(issues: list[dict], now: float, grace: float = STRANDED_TODO_GRACE) -> list[dict]:
-    """`todo` tasks no one will ever run: no assignee, not a stage, quiet past the grace.
+def stranded_todos(issues: list[dict], now: float, grace: float = STRANDED_TODO_GRACE,
+                   workless: frozenset[str] = frozenset()) -> list[dict]:
+    """`todo` tasks no one will ever run: not a stage, quiet past the grace, and no
+    assignee or one in `workless` (agents that work no tasks: the Dispatcher).
 
     Promotion reads `backlog` and a wake fires on assignment, so a `todo` with
     no assignee is dispatched by nothing; one sat 13 days. It cannot be made
-    unwritable instead, because every re-dispatch passes through it. Stages are
-    excluded: a held Verify waits `todo` and unassigned for build capacity by
-    design, and the sweep dispatches it from there.
+    unwritable instead, because every re-dispatch passes through it. A `todo` on
+    the Dispatcher is the same dead end: Reviewer follow-ups landed there for days,
+    filed to the Review's creator in the belief that it was the Coordinator. Stages
+    are excluded: a held Verify waits `todo` and unassigned for build capacity by
+    design, and the sweep dispatches it from there (and one parked `todo` on the
+    Dispatcher, by verify_queue).
     """
     return [
         i for i in issues
         if i["status"] == "todo"
-        and not i.get("assigneeAgentId") and not i.get("assigneeUserId")
+        and (not i.get("assigneeAgentId") or i["assigneeAgentId"] in workless) and not i.get("assigneeUserId")
         and stage_of(i) is None
         and now - iso_ts(i["updatedAt"]) >= grace
     ]
 
 
-def park_stranded_todos(api: Api) -> int:
-    """Move stranded `todo` tasks to `backlog`, where promotion's checks apply. Returns how many."""
-    parked = stranded_todos(api.issues(status="todo"), time.time())
+def park_stranded_todos(api: Api, agents: dict | None = None) -> int:
+    """Move stranded `todo` tasks to unassigned `backlog`, where promotion's checks apply. Returns how many."""
+    workless = frozenset(a for a in [(agents or {}).get("Dispatcher")] if a)
+    parked = stranded_todos(api.issues(status="todo"), time.time(), workless=workless)
     for issue in parked:
+        on = "assigned to the Dispatcher, which works no tasks" if issue.get("assigneeAgentId") else "with no assignee"
         api.set_status(
             issue,
-            {"status": "backlog"},
-            "Parked in `backlog`: this task was `todo` with no assignee, a state nothing "
+            {"status": "backlog", "assigneeAgentId": None},
+            f"Parked in `backlog`: this task was `todo` {on}, a state nothing "
             "dispatches. Promotion picks it up from here, with the usual hold and contention checks.",
-            f"strand  {issue['identifier']}: unassigned todo -> backlog",
+            f"strand  {issue['identifier']}: stranded todo -> backlog",
         )
     return len(parked)
 

@@ -84,7 +84,8 @@ Review tasks live in `in_review` status (not `todo`). Coordinator creates them w
    - A second system/helper duplicating one that already exists. Grep before accepting a new one.
    - Tests weakened to pass: loosened assertions, deleted cases, a fixture changed to match wrong output.
 
-6. **Fix what you find.** Multi-file or architectural fixes → file a Paperclip issue for Coordinator instead.
+6. **Fix what you find.** Multi-file or architectural fixes → file a follow-up task instead, for the Coordinator to promote:
+   `POST /api/issues` with `status: "backlog"`, **no `assigneeAgentId`**, `parentId` your Review's parent and `goalId` its goal. The description carries What / Why / Where / Done-when / Label, and the parent's `Section:` and `Source:` lines copied verbatim, which the Coordinator's re-validation and duplicate check read. Never assign it to anyone: your Review's `createdByAgentId` is the Dispatcher, a script that works no tasks, and follow-ups filed to it sat for days.
 7. **Complete.** `PATCH /api/issues/{issueId}` with `{"status":"done","comment":"<comment>"}`. Every task exits `done`, whether you fixed things or found nothing. A comment without a status change is not completion.
 
 ## What not to commit
