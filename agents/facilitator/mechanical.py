@@ -16,6 +16,14 @@ day of runs, which the nightly run read fifty rows at a time (`run_digest`), and
 main's nightly check is passing or has stopped arriving (`read_nightly`). The status
 moves the server's transition table flagged are counted the same way (`status_flags`).
 
+A Worker run that hits its timeout is routed, not re-queued (`worker_timeouts`). The
+re-fire alone sent the same oversized task back into the same wall two or three times,
+and each run left its partial work uncommitted in the worktree, where the next run's
+clean-tree check refused it and only an operator could recover it. The sweep commits
+what the run left, holds the task on a `Timeout:` child assigned to the Facilitator,
+which reads the run and decides (INSTRUCTIONS §2c), and holds a task that times out a
+second time for the Planner to split.
+
 What still needs a reader stays in the Facilitator's sweep: why a toggle did not take,
 whether a wedge is new, run productivity, config drift, comment-without-PATCH. This
 module writes REPORT_FILE for that sweep to read.
@@ -97,6 +105,12 @@ NIGHTLY_STALE_SECONDS = float(os.environ.get("FACILITATOR_NIGHTLY_STALE_SECONDS"
 NIGHTLY_BATCH = 100
 NIGHTLY_MAX_COMMITS = 1000
 WEDGE_TITLE = "[class:wedged-dispatcher] "
+TIMEOUT_TITLE = "Timeout: "
+TIMEOUT_KEY = "timeout"
+#: Timed-out runs already routed, by run id, so a sweep acts on each once.
+TIMEOUTS_FILE = STATE_DIR / "facilitator-timeouts.json"
+#: The agents whose timeouts are routed, by roster name.
+TIMEOUT_AGENTS = ("Worker",)
 #: Runs opened for work executing outside the server; they occupy no dispatch slot.
 DETACHED_INVOCATION_SOURCE = "detached_external"
 STAGE_PREFIXES = ("Review:", "Verify:", "ci-fix:", "Rebase ")
@@ -560,6 +574,125 @@ def file_wedges(api, found: list[dict], filed_before: list[dict]) -> list[str]:
     return filed
 
 
+# --------------------------------------------------------------------------- §2c Worker timeouts
+
+
+def run_issue(run: dict) -> str | None:
+    return (run.get("contextSnapshot") or {}).get("issueId") or run.get("issueId")
+
+
+def worker_timeouts(runs: list[dict], agents: set[str], handled: dict, now: float) -> dict[str, list[dict]]:
+    """Timed-out runs of `agents` inside DIGEST_SECONDS and not yet `handled`, by issue, newest first.
+
+    A later run on the issue does not settle it. The retry comes within minutes, and
+    one that refuses the dirty tree the timeout left still ends `succeeded`, with the
+    task where it was. What settles it is the task's state when the sweep reads it.
+    """
+    by_issue: dict[str, list[dict]] = {}
+    for run in runs:
+        issue = run_issue(run)
+        if run.get("status") != "timed_out" or run.get("agentId") not in agents or not issue:
+            continue
+        if run["id"] in handled or now - ts(run.get("finishedAt") or run["createdAt"]) > DIGEST_SECONDS:
+            continue
+        by_issue.setdefault(issue, []).append(run)
+    for found in by_issue.values():
+        found.sort(key=lambda r: r["createdAt"], reverse=True)
+    return by_issue
+
+
+def save_partial(project: Path, ident: str, run_id: str, dry_run: bool) -> str | None:
+    """Commit what a timed-out run left uncommitted in the task's worktree; the commit, or None.
+
+    The paths are staged by name from `git status`: a task worktree holds only its
+    own task's edits, and naming them keeps that true of the commit.
+    """
+    wt = project / ".paperclip" / "worktrees" / ident
+    if not wt.is_dir():
+        return None
+    status = git(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout
+    entries = [e for e in status.split("\0") if e]
+    paths, skip = [], False
+    for entry in entries:
+        if skip:  # a rename's source, which follows its destination under -z
+            paths.append(entry)
+            skip = False
+            continue
+        paths.append(entry[3:])
+        skip = entry[0] in "RC"
+    if not paths or git(wt, "branch", "--show-current").stdout.strip() != f"task/{ident}":
+        return None
+    if dry_run:
+        return "DRY"
+    git(wt, "add", "--all", "--", *paths)
+    git(wt, "commit", "-q", "--no-verify", "-m",
+        f"wip: partial work from timed-out run {run_id[:8]}\n\n"
+        "Committed by the Dispatcher's sweep as the run left it, so the next run starts "
+        "from a clean tree with this work on the branch. Not built.")
+    return git(wt, "rev-parse", "--short=10", "HEAD").stdout.strip()
+
+
+def route_timeout(api, issue: dict, run: dict, children: list[dict], facilitator: str | None,
+                  saved: str | None) -> str:
+    """Hold `issue` for the Facilitator's read of `run`, or for the Planner on a repeat. The route taken."""
+    ident = issue["identifier"]
+    kept = f" Its uncommitted work is on the branch as {saved}." if saved else ""
+    earlier = [c["identifier"] for c in children if c.get("title", "").startswith(TIMEOUT_TITLE)]
+    if earlier or not facilitator:
+        why = (f"a second Worker timeout (run {run['id'][:8]}; earlier: {', '.join(earlier)})" if earlier
+               else f"a Worker timeout (run {run['id'][:8]}) with no Facilitator to read it")
+        note = f"{why}: split this task into a chain the Worker finishes inside its timeout before re-dispatching it.{kept}"
+        api.set_status(issue, {"hold": {"kind": "planner", "note": note}}, f"Held: planner — {note}",
+                       f"timeout {ident}: hold for the Planner to split")
+        return "planner"
+    created = api.write(
+        "POST", "/issues",
+        {"title": f"{TIMEOUT_TITLE}{ident} (run {run['id'][:8]})", "parentId": issue["id"],
+         "dedupeKey": TIMEOUT_KEY, "assigneeAgentId": facilitator, "status": "todo", "priority": "high",
+         "description": f"Worker run `{run['id']}` on {ident} hit its timeout ({run.get('startedAt')} to "
+                        f"{run.get('finishedAt')}).{kept} Read the run and route {ident}: Facilitator "
+                        "INSTRUCTIONS §2c. Closing this task releases the hold on it."},
+        f"timeout {ident}: file the Facilitator's read of run {run['id'][:8]}")
+    if created:
+        note = f"until {created['identifier']} reads timed-out run {run['id'][:8]}.{kept}"
+        api.write("PATCH", f"/issues/{issue['id']}",
+                  {"hold": {"kind": "until_merge", "blockers": [created["identifier"]], "note": note},
+                   "comment": f"Held: until {created['identifier']} merges — {note}"},
+                  f"timeout {ident}: hold on {created['identifier']}")
+    return "facilitator"
+
+
+def handle_timeouts(api, project: Path, runs: list[dict], live_runs: list[dict], roster: list[dict],
+                    now: float) -> list[dict]:
+    names = {a["name"]: a["id"] for a in roster}
+    agents = {names[n] for n in TIMEOUT_AGENTS if n in names}
+    handled = {k: v for k, v in load(TIMEOUTS_FILE).items() if now - v <= 2 * DIGEST_SECONDS}
+    live = {run_issue(r) for r in live_runs}
+    routed = []
+    for issue_id, found in worker_timeouts(runs, agents, handled, now).items():
+        if issue_id in live:  # a retry is running: judge the task when it ends
+            continue
+        run = found[0]
+        issue = api.get(f"/issues/{issue_id}")
+        # Only a task the timed-out agent still holds, unstarted again: anything else
+        # has moved past the run (the retry finished it, or it was reassigned).
+        if isinstance(issue, dict) and issue.get("status") in UNRUN_STATUSES \
+                and issue.get("assigneeAgentId") == run["agentId"]:
+            try:
+                saved = save_partial(project, issue["identifier"], run["id"], api.dry_run)
+                children = api.issues(parentId=issue["id"]) or []
+                route = route_timeout(api, issue, run, children, names.get("Facilitator"), saved)
+            except Exception as err:  # one task's failure is reported; the sweep and the other timeouts go on
+                routed.append({"identifier": issue["identifier"], "run": run["id"], "error": str(err)[:300]})
+                continue
+            routed.append({"identifier": issue["identifier"], "run": run["id"], "route": route, "saved": saved,
+                           "timeouts": len(found)})
+        for r in found:
+            handled[r["id"]] = now
+    save(TIMEOUTS_FILE, handled, api.dry_run)
+    return routed
+
+
 # --------------------------------------------------------------------------- §7 merged branches
 
 
@@ -753,6 +886,10 @@ def sweep(api, project: Path, open_heads: set[str] | None, roster: list[dict], q
     finished = finish_toggles(api, pending)
     save(PENDING_FILE, pending, api.dry_run)
 
+    # Before the missed-wake scan: a task the timeout route holds is no longer owed a wake.
+    runs = api.get(f"/heartbeat-runs?limit={DIGEST_ROWS}") or []
+    timeouts = handle_timeouts(api, project, runs, live_runs, roster, now)
+
     open_issues = api.issues(status="in_review,in_progress")
     # By name: the roster is the only place the Architect's id lives.
     parent_owed = frozenset(a["id"] for a in roster if a.get("name") == "Architect")
@@ -795,7 +932,7 @@ def sweep(api, project: Path, open_heads: set[str] | None, roster: list[dict], q
         main_nightly = previous.get("nightly") or nightly(project, now)
 
     names = {a["id"]: a["name"] for a in roster}
-    digest = run_digest(api.get(f"/heartbeat-runs?limit={DIGEST_ROWS}") or [], names, now)
+    digest = run_digest(runs, names, now)
     since = datetime.fromtimestamp(now - DIGEST_SECONDS, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         flags = status_flags(api.get(f"/activity?action={FLAG_ACTION}&since={since}&limit={FLAG_ROWS}"), names, now)
@@ -818,6 +955,7 @@ def sweep(api, project: Path, open_heads: set[str] | None, roster: list[dict], q
         "runDigest": digest,
         "statusFlags": flags,
         "nightly": main_nightly,
+        "timeoutsRouted": timeouts,
         "wedged": found,
         "wedgeFiled": filed,
         "branchesAt": branches_at,
