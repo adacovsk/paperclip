@@ -149,12 +149,12 @@ def is_stage(issue: dict) -> bool:
 
 def missed_wakes(issues: list[dict], live_runs: list[dict], paused: set[str], skip_agent: str | None,
                  now: float, quiet_since=None, parent_closed=None,
-                 parent_owed: frozenset[str] = frozenset()) -> list[dict]:
+                 parent_owed: frozenset[str] = frozenset(), waiting_on_stage=None) -> list[dict]:
     """Assigned tasks whose wake never started a run, oldest stall first.
 
-    A Worker parent `in_review` with no run is waiting on its stage children, which is
-    healthy; only a stage, or a task its agent had already taken `in_progress`, is owed
-    a run. The Dispatcher's own Verifies wait on a cloud build with no run by design.
+    A parent `in_review` with no run is waiting on its stage children, which is
+    healthy while one is open; a stage, a task its agent had already taken
+    `in_progress`, or a parent with no open stage is owed a run. The Dispatcher's own Verifies wait on a cloud build with no run by design.
 
     `parent_owed` names agents that hold a parent `in_review` only to act on it
     themselves — the Architect, handed a parent with no `Verify:` stage to open its
@@ -162,6 +162,12 @@ def missed_wakes(issues: list[dict], live_runs: list[dict], paused: set[str], sk
     Leaving it out stranded one for about 23h, twice: the Architect bound its cloud
     verdict's wake to the stage-less parent, the verdict came back PASS, and nothing
     re-fired it.
+
+    `waiting_on_stage(issue)` says whether a parent has a stage child still open. A
+    parent with none is waiting on nothing, whoever holds it: a chain step the
+    Coordinator re-dispatched to the Worker while `in_review` has no children, and
+    sat ~22h with its dead wake never re-fired, with three tasks held behind it.
+    Without the callable, a parent is taken to be waiting.
 
     `quiet_since(issue)` is when the task last did anything off the board, or None
     while work it is waiting on is still running: a Verify has no run for the hours
@@ -180,8 +186,8 @@ def missed_wakes(issues: list[dict], live_runs: list[dict], paused: set[str], sk
             continue
         if issue["status"] not in ("in_review", "in_progress"):
             continue
-        if issue["status"] == "in_review" and not is_stage(issue) and agent not in parent_owed:
-            continue
+        # Asked last, after the cheap checks: it may read the task's children.
+        parent_waits = issue["status"] == "in_review" and not is_stage(issue) and agent not in parent_owed
         if issue.get("activeRun") or issue["id"] in live_issues:
             continue
         if issue.get("executionRunId") and issue["executionRunId"] in live_ids:
@@ -196,8 +202,29 @@ def missed_wakes(issues: list[dict], live_runs: list[dict], paused: set[str], sk
             continue
         if parent_closed and is_stage(issue) and parent_closed(issue):
             continue
+        if parent_waits and (waiting_on_stage is None or waiting_on_stage(issue)):
+            continue
         out.append(issue)
     return sorted(out, key=lambda i: i["updatedAt"])
+
+
+def open_stage_check(api, open_issues: list[dict]):
+    """`waiting_on_stage` for missed_wakes: a stage child listed open answers it; else the children are read.
+
+    A failed read counts as waiting: a toggle bought on a guess would wake an agent
+    whose stage may still be running.
+    """
+    listed = {i.get("parentId") for i in open_issues if is_stage(i)}
+
+    def waiting(issue: dict) -> bool:
+        if issue["id"] in listed:
+            return True
+        try:
+            children = api.get(f"/issues?parentId={issue['id']}") or []
+        except Exception:  # noqa: BLE001 - any failed read is "unknown", which waits
+            return True
+        return any(is_stage(c) and c.get("status") not in FINISHED for c in children)
+    return waiting
 
 
 def closed_parent_check(api, open_issues: list[dict]):
@@ -911,7 +938,7 @@ def sweep(api, project: Path, open_heads: set[str] | None, roster: list[dict], q
     # By name: the roster is the only place the Architect's id lives.
     parent_owed = frozenset(a["id"] for a in roster if a.get("name") == "Architect")
     stalled = missed_wakes(open_issues, live_runs, paused, me, now, quiet_since,
-                           closed_parent_check(api, open_issues), parent_owed)
+                           closed_parent_check(api, open_issues), parent_owed, open_stage_check(api, open_issues))
     routine_firings = api.issues(status=",".join(UNRUN_STATUSES + PARKED_STATUSES), includeRoutineExecutions="true")
     last_fired = routine_last_fired(api.get("/routines") or [])
     refire, superseded = missed_routines(routine_firings, live_runs, paused, me, now, last_fired)
