@@ -100,6 +100,8 @@ Each row carries `agentId`, `status` (`running`/`succeeded`/`failed`/`cancelled`
 
 Note `usageJson`/`resultJson` are null while a run is `running` and on `cancelled` runs — judge productivity only on terminal `succeeded`/`failed` rows. Treat a **404 from any of these routes as a sweep error, not an empty result set**: report it rather than recording `Pipeline healthy`.
 
+**Read `itemRefusals` in the report**: the server's 4xx answers to the Dispatcher's per-task writes, by item, with a count and the server's reason. A refused write costs that task only, so the sweep goes on; the same item refused sweep after sweep is stuck until someone fixes it. File a recurring one under `[class:item-write-refused]` (§Filing) with the body: the reason is usually a rule the task's state breaks (a hold the server will not accept, a move its transition table refuses).
+
 ### 3a. Status-move flags
 
 **Read `statusFlags` in the report**: the last 24h of status moves the server's transition table flagged (`doc/SPEC-implementation.md` §8.2), counted `byKind` and `byPair`, and split by who owns the fix. The table reports these moves and does not refuse them yet. Each caller still making one is a fix owed before refusal is turned on, and a run of quiet sweeps is the evidence it can be.
