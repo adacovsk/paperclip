@@ -21,8 +21,17 @@ re-dispatches or deletes things that are still live.
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
+import time
 import urllib.error
+from pathlib import Path
+
+#: Per-item refusals, read into the Facilitator's report (mechanical.py `itemRefusals`).
+REFUSALS_FILE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "paperclip-dispatcher" / "item-refusals.json"
+#: A refusal not seen again for this long is dropped from the file.
+REFUSAL_KEEP_SECONDS = 24 * 3600
 
 
 class ApiUnreachable(Exception):
@@ -81,3 +90,57 @@ class skip_unreachable:  # noqa: N801 - used as a statement: `with skip_unreacha
         self.skipped = True
         print(f"{self.what}: {said}; left for the next sweep", flush=True)
         return True
+
+
+class skip_item(skip_unreachable):  # noqa: N801 - used as a statement: `with skip_item(...)`
+    """`skip_unreachable` for a block that works on one item, which also contains a 4xx.
+
+    A 4xx is the server refusing this item's write, a fact about the item: one task
+    whose hold the server would not accept killed every sweep, every half hour, and
+    with it every task behind it in the queue. Contained, it costs that item. It is
+    logged with its body, which is the server's reason, and recorded in
+    REFUSALS_FILE, so a refusal that repeats each sweep reaches a reader as a count.
+    A 5xx, or a 4xx around a whole step, still propagates: those are not one item's.
+    """
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if exc_type is not None and issubclass(exc_type, urllib.error.HTTPError) and 400 <= exc.code < 500:
+            try:
+                body = exc.read().decode(errors="replace").strip()
+            except Exception:  # the body is the reason, not the containment
+                body = ""
+            body = " ".join(body.split())[:300]
+            self.skipped = True
+            print(f"{self.what}: refused {exc.code}" + (f" ({body})" if body else "") + "; left for the next sweep",
+                  flush=True)
+            record_refusal(self.what, exc.code, body)
+            return True
+        return super().__exit__(exc_type, exc, tb)
+
+
+def record_refusal(what: str, code: int, body: str, now: float | None = None, path: Path | None = None) -> None:
+    """Count a refusal in REFUSALS_FILE under `what`, dropping entries quiet past REFUSAL_KEEP_SECONDS."""
+    now = time.time() if now is None else now
+    path = path or REFUSALS_FILE
+    try:
+        found = json.loads(path.read_text())
+    except (OSError, ValueError):
+        found = {}
+    found = {k: v for k, v in found.items() if now - v.get("lastAt", 0) <= REFUSAL_KEEP_SECONDS}
+    entry = found.setdefault(what, {"count": 0, "firstAt": now})
+    entry.update(count=entry["count"] + 1, lastAt=now, status=code, body=body)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(found, indent=1))
+    except OSError as err:  # recording is a report; it never costs the sweep
+        print(f"  refusal not recorded: {err}", flush=True)
+
+
+def read_refusals(now: float | None = None, path: Path | None = None) -> dict:
+    """REFUSALS_FILE's entries seen inside REFUSAL_KEEP_SECONDS."""
+    now = time.time() if now is None else now
+    try:
+        found = json.loads((path or REFUSALS_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in found.items() if now - v.get("lastAt", 0) <= REFUSAL_KEEP_SECONDS}

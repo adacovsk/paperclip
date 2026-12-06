@@ -12,7 +12,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
-from unreachable import ApiUnreachable, skip_unreachable, transport_failure  # noqa: E402
+import tempfile  # noqa: E402
+from unreachable import ApiUnreachable, read_refusals, record_refusal, skip_item, skip_unreachable, transport_failure  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("dispatch", Path(__file__).with_name("dispatch.py"))
 dispatch = importlib.util.module_from_spec(_spec)
@@ -123,3 +124,59 @@ class Guard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def refused(code: int, body: bytes = b'{"error":"A planner hold cannot stand on a done task"}'):
+    return urllib.error.HTTPError("http://x/api/issues/1", code, "refused", {}, io.BytesIO(body))
+
+
+class ItemGuard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.file = Path(self.tmp.name, "refusals.json")
+        patcher = mock.patch("unreachable.REFUSALS_FILE", self.file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_a_refused_item_costs_only_that_item_and_says_why(self):
+        done, out = [], io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for item in ("a", "b", "c"):
+                with skip_item(f"promote {item}"):
+                    if item == "b":
+                        raise refused(422)
+                    done.append(item)
+        self.assertEqual(done, ["a", "c"])
+        self.assertIn("promote b: refused 422 (", out.getvalue())
+        self.assertIn("A planner hold cannot stand on a done task", out.getvalue())
+
+    def test_a_repeat_is_counted(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(3):
+                with skip_item("promote b"):
+                    raise refused(422)
+        entry = read_refusals()["promote b"]
+        self.assertEqual((entry["count"], entry["status"]), (3, 422))
+        self.assertIn("planner hold", entry["body"])
+
+    def test_a_server_error_still_propagates(self):
+        with self.assertRaises(urllib.error.HTTPError):
+            with skip_item("promote b"):
+                raise refused(500)
+
+    def test_a_whole_step_guard_does_not_contain_a_refusal(self):
+        with self.assertRaises(urllib.error.HTTPError):
+            with skip_unreachable("promote"):
+                raise refused(422)
+
+    def test_it_still_contains_no_answer(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            with skip_item("x") as hit:
+                raise ApiUnreachable("no")
+        self.assertTrue(hit.skipped)
+
+    def test_a_quiet_refusal_ages_out(self):
+        record_refusal("old", 422, "", now=0.0, path=self.file)
+        record_refusal("new", 409, "", now=30 * 3600, path=self.file)
+        self.assertEqual(list(read_refusals(now=30 * 3600, path=self.file)), ["new"])
