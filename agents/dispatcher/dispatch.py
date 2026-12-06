@@ -1505,17 +1505,23 @@ def sweep(api: Api, project: Path) -> None:
     # Held verifies first: they waited longest for a build slot.
     held_verifies: list[dict] = []
     with skip_unreachable("held-verifies"):
-        held_verifies = [v for v in api.issues(status="todo") if stage_of(v) == "verify" and not v.get("assigneeAgentId")]
+        held_verifies = verify_queue(api.issues(status="todo,in_review"), agents)
     for held in sorted(held_verifies, key=lambda v: v["createdAt"]):
         with skip_unreachable(f"verify  {held['identifier']}"):
-            body = api.get(f"/issues/{held['id']}").get("description") or ""
-            if HELD_VERIFY not in body or not take_capacity():
+            if not held.get("assigneeAgentId"):
+                body = api.get(f"/issues/{held['id']}").get("description") or ""
+                if HELD_VERIFY not in body:
+                    continue
+            if not take_capacity():
                 continue
             launcher = self_launcher(held.get("parentId"))
             api.set_status(
                 held,
                 {"status": "in_review", "assigneeAgentId": launcher[0] if launcher else agents["Architect"]},
-                "Dispatching: verify capacity is free (held at creation for lack of a build slot).",
+                "Dispatching: verify capacity is free (held at creation for lack of a build slot)."
+                if not held.get("assigneeAgentId") else
+                f"Dispatching: this Verify was parked `{held['status']}` off the verify lane, where no step "
+                "launches it; verify capacity is free.",
                 f"verify  {held['identifier']}: dispatch held verify",
             )
             if launcher:
@@ -2709,6 +2715,30 @@ def park_stranded_todos(api: Api) -> int:
             f"strand  {issue['identifier']}: unassigned todo -> backlog",
         )
     return len(parked)
+
+
+def verify_queue(issues: list[dict], agents: dict) -> list[dict]:
+    """The Verifies the sweep dispatches when a build slot is free.
+
+    Held at creation: `todo`, unassigned, its description carrying HELD_VERIFY (the
+    caller reads the body). Parked off the lane: no hold, no run, and either `todo`
+    on the Dispatcher or `todo`/`in_review` on the Planner. A ruling that hands a
+    Verify back leaves it in one of those, and the relaunch path reads only the
+    Dispatcher's and the Architect's `in_review` Verifies, so nothing else launched
+    it: one sat 11.6 hours after the Planner's ruling said it was ready.
+    """
+    off_lane = {(agents.get("Dispatcher"), "todo"), (agents.get("Planner"), "todo"), (agents.get("Planner"), "in_review")}
+    queue = []
+    for v in issues:
+        if stage_of(v) != "verify" or v.get("hold") or v.get("assigneeUserId"):
+            continue
+        agent = v.get("assigneeAgentId")
+        if not agent:
+            if v.get("status") == "todo":
+                queue.append(v)
+        elif (agent, v.get("status")) in off_lane and not v.get("activeRun") and not v.get("executionRunId"):
+            queue.append(v)
+    return queue
 
 
 # The agent a released stage goes back to. A stage is never promotion's work:
