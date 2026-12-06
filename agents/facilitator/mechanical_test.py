@@ -55,6 +55,33 @@ class MissedWakes(unittest.TestCase):
         self.assertEqual(m.missed_wakes([parent], [], set(), None, NOW, lambda i: None,
                                         parent_owed=frozenset({"architect"})), [])
 
+    def test_a_worker_parent_with_no_open_stage_is_owed_a_run(self):
+        parent = task("A", title="§4.1 Author a thing", agent="worker")
+        self.assertEqual(m.missed_wakes([parent], [], set(), None, NOW, waiting_on_stage=lambda i: False), [parent])
+
+    def test_a_worker_parent_with_an_open_stage_still_waits(self):
+        parent = task("A", title="§4.1 Author a thing", agent="worker")
+        self.assertEqual(m.missed_wakes([parent], [], set(), None, NOW, waiting_on_stage=lambda i: True), [])
+
+    def test_open_stage_check_reads_listed_stages_then_children(self):
+        class Api:
+            def __init__(self, kids):
+                self.kids, self.reads = kids, 0
+
+            def get(self, path):
+                self.reads += 1
+                if self.kids is None:
+                    raise OSError("down")
+                return self.kids
+        listed = [task("S", title="Review: P-1 x", parentId="P1")]
+        api = Api([])
+        self.assertTrue(m.open_stage_check(api, listed)({"id": "P1"}))
+        self.assertEqual(api.reads, 0)
+        self.assertFalse(m.open_stage_check(Api([{"title": "Review: P x", "status": "done"},
+                                                 {"title": "§4 child", "status": "todo"}]), [])({"id": "P2"}))
+        self.assertTrue(m.open_stage_check(Api([{"title": "Verify: P x", "status": "blocked"}]), [])({"id": "P2"}))
+        self.assertTrue(m.open_stage_check(Api(None), [])({"id": "P2"}))
+
     def test_an_in_progress_task_its_agent_took_is_owed_a_run(self):
         self.assertEqual(stalled([task("A", title="§4.1 Author a thing", status="in_progress")]), ["A"])
 
