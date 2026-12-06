@@ -2053,7 +2053,7 @@ class VerifyCapacityProbe(unittest.TestCase):
                 "createdAt": "2026-01-01T00:00:00Z", "parentId": "p1",
                 "description": dispatch.HELD_VERIFY}
         api = SweepSurvivesFailedReads.Api(SweepSurvivesFailedReads.ROSTER, held)
-        api.issues = lambda **q: [held] if q.get("status") == "todo" else []
+        api.issues = lambda **q: [held] if "todo" in (q.get("status") or "") else []
         api.set_status = mock.Mock()
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(dispatch, "STATE_DIR", Path(tmp)), \
@@ -2069,6 +2069,39 @@ class VerifyCapacityProbe(unittest.TestCase):
             dispatch.sweep(api, Path("/proj"))
         api.set_status.assert_not_called()
         self.assertIn("capacity: verify-census.sh timed out after 60s; no verify dispatched", out.getvalue())
+
+
+class VerifyQueue(unittest.TestCase):
+    AGENTS = {"Dispatcher": "disp", "Planner": "plan", "Architect": "arch"}
+
+    def v(self, ident, status, agent=None, **kw):
+        return {"id": ident, "identifier": ident, "title": f"Verify: X-{ident} thing", "status": status,
+                "assigneeAgentId": agent, "createdAt": "2026-01-01T00:00:00Z", **kw}
+
+    def queued(self, issues):
+        return [i["identifier"] for i in dispatch.verify_queue(issues, self.AGENTS)]
+
+    def test_a_held_verify_and_one_parked_off_the_lane_are_queued(self):
+        self.assertEqual(self.queued([self.v("1", "todo"), self.v("2", "todo", "disp"),
+                                      self.v("3", "in_review", "plan"), self.v("4", "todo", "plan")]),
+                         ["1", "2", "3", "4"])
+
+    def test_a_verify_on_its_lane_is_not_requeued(self):
+        self.assertEqual(self.queued([self.v("1", "in_review", "disp"), self.v("2", "in_review", "arch"),
+                                      self.v("3", "todo", "arch")]), [])
+
+    def test_a_held_running_or_human_verify_is_left_alone(self):
+        self.assertEqual(self.queued([
+            self.v("1", "todo", "plan", hold={"kind": "planner"}),
+            self.v("2", "in_review", "plan", activeRun={"id": "r"}),
+            self.v("3", "todo", "disp", executionRunId="r"),
+            self.v("4", "todo", assigneeUserId="u"),
+            self.v("5", "in_review"),
+        ]), [])
+
+    def test_only_verify_stages_are_queued(self):
+        review = {**self.v("1", "todo", "disp"), "title": "Review: X-1 thing"}
+        self.assertEqual(self.queued([review]), [])
 
 
 if __name__ == "__main__":
