@@ -21,6 +21,14 @@ task for §4.1020 carried neither `§4.1020` nor a `Source:` anchor, only the fi
 title without its `(§4.1020)` suffix. A section-number search cannot see that task, and
 it reached an open PR beside the first one.
 
+A live task also claims every section one of its ancestors names, whatever its own
+title says and whatever the ancestor's status. A Reviewer's follow-up is filed as a
+child, titled for the change rather than the section, and can deliver the section on its
+own: "Basic Finisher via Finishing Precision" shipped §4.3408 under a parent that was
+cancelled, and the section's re-filing, which no search by number or title could tie to
+that child, was built a second time beside it. The candidate's own subtree is excluded
+with the candidate.
+
 Stage subtasks (`Review:`, `Verify:`, `ci-fix:`, `Rebase `) are part of their parent's
 claim, not claims of their own, and are ignored. They are told apart by title, not by
 `parentId`: a Reviewer files its follow-up work as a child of the task it reviewed, and
@@ -68,7 +76,11 @@ def normalise(title: str) -> str:
 
 
 def fetch(query: str) -> list[dict]:
-    url = f"{API}/api/issues?" + urllib.parse.urlencode({"q": query})
+    return fetch_query({"q": query})
+
+
+def fetch_query(params: dict[str, str]) -> list[dict]:
+    url = f"{API}/api/issues?" + urllib.parse.urlencode(params)
     headers = {}
     if key := os.environ.get("PAPERCLIP_API_KEY"):
         headers["Authorization"] = f"Bearer {key}"
@@ -91,22 +103,62 @@ def is_live(issue: dict, days: int, now: datetime) -> bool:
     return now - when <= timedelta(days=days)
 
 
+def issue_text(issue: dict) -> str:
+    return f"{issue.get('title', '')}\n{issue.get('description') or ''}"
+
+
+#: How far up a parent chain a claim is inherited: a follow-up of a follow-up of the
+#: section's task. Deeper than that the lineage is not evidence of the same front.
+MAX_DEPTH = 3
+
+
+def lineage(issue: dict, by_key: dict[str, dict]) -> list[dict]:
+    """The issue, then its ancestors that are in the task list, nearest first."""
+    line, seen = [issue], {id(issue)}
+    while len(line) <= MAX_DEPTH:
+        parent = by_key.get(line[-1].get("parentId") or "")
+        if parent is None or id(parent) in seen:
+            break
+        line.append(parent)
+        seen.add(id(parent))
+    return line
+
+
+def descendants(roots: list[dict], children_of) -> list[dict]:
+    """Every task below `roots`, to `MAX_DEPTH` levels, fetched through `children_of`."""
+    out, level = [], roots
+    for _ in range(MAX_DEPTH):
+        level = [child for parent in level if parent.get("id") for child in children_of(parent["id"])]
+        if not level:
+            break
+        out.extend(level)
+    return out
+
+
 def claims(issues: list[dict], section: str, title: str, exclude: str | None,
            days: int, now: datetime, slice_paths: list[str] | None = None) -> list[tuple[dict, str]]:
     sec = re.compile(rf"§\s*{re.escape(section)}(?![\d.])")
     want = normalise(title)
+    by_key = {key: issue for issue in issues for key in (issue.get("id"), issue.get("identifier")) if key}
     found: dict[str, tuple[dict, str]] = {}
     for issue in issues:
         ident = issue.get("identifier", "")
-        if ident == exclude or ident in found or not is_live(issue, days, now):
+        if ident in found or not is_live(issue, days, now) or is_stage(issue):
             continue
-        if is_stage(issue):
+        line = lineage(issue, by_key)
+        if any(a.get("identifier") == exclude for a in line):
             continue
-        text = f"{issue.get('title', '')}\n{issue.get('description') or ''}"
+        text = issue_text(issue)
+        why = f"names §{section}"
+        if not sec.search(text):
+            naming = next((a for a in line[1:] if sec.search(issue_text(a))), None)
+            if naming is not None:
+                text = f"{text}\n{issue_text(naming)}"
+                why = f"child of {naming.get('identifier')}, which names §{section}"
         have = normalise(issue.get("title", ""))
         if sec.search(text):
             if slice_paths is None:
-                found[ident] = (issue, f"names §{section}")
+                found[ident] = (issue, why)
             elif issue.get("status") != "done":
                 found[ident] = (issue, f"slice of §{section} still in flight")
             elif shared := [p for p in slice_paths if p in text]:
@@ -138,6 +190,11 @@ def main(argv: list[str] | None = None) -> int:
             # title's leading words (which a section-less duplicate still shares).
             words = " ".join(normalise(args.title).split()[:5])
             issues = fetch(section) + (fetch(words) if words else [])
+            # The section's tasks, cancelled ones included, then everything filed under
+            # them: a child that never names the section still claims it.
+            sec = re.compile(rf"§\s*{re.escape(section)}(?![\d.])")
+            roots = [i for i in issues if sec.search(issue_text(i))]
+            issues += descendants(roots, lambda pid: fetch_query({"parentId": pid}))
     except (OSError, ValueError) as exc:
         print(f"section-claims: cannot read tasks ({exc}) — treat §{section} as claimed", file=sys.stderr)
         return 2
