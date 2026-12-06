@@ -2133,3 +2133,10 @@ class StrandedTodoTest(unittest.TestCase):
 
     def test_other_statuses_are_ignored(self):
         self.assertEqual(dispatch.stranded_todos([self.todo(3600, status="backlog")], self.NOW, 600), [])
+
+    def test_a_todo_on_the_dispatcher_is_stranded_but_its_stage_is_not(self):
+        issues = [self.todo(3600, assigneeAgentId="disp"),
+                  self.todo(3600, assigneeAgentId="disp", title="Verify: AA-2 x", dedupeKey="verify", parentId="p"),
+                  self.todo(3600, assigneeAgentId="worker")]
+        self.assertEqual(len(dispatch.stranded_todos(issues, self.NOW, 600, frozenset({"disp"}))), 1)
+        self.assertEqual(dispatch.stranded_todos(issues, self.NOW, 600), [])
