@@ -574,6 +574,23 @@ def file_wedges(api, found: list[dict], filed_before: list[dict]) -> list[str]:
     return filed
 
 
+# --------------------------------------------------------------------------- per-item refusals
+
+
+def item_refusals() -> dict:
+    """The Dispatcher's contained 4xx refusals of the last day (its unreachable.py), by item.
+
+    Read from the file, not imported: this module also runs where the Dispatcher's
+    directory is not on the path, and a report field is not worth a failed sweep.
+    """
+    try:
+        found = json.loads((STATE_DIR / "item-refusals.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    now = time.time()
+    return {k: v for k, v in found.items() if now - v.get("lastAt", 0) <= DIGEST_SECONDS}
+
+
 # --------------------------------------------------------------------------- §2c Worker timeouts
 
 
@@ -956,6 +973,7 @@ def sweep(api, project: Path, open_heads: set[str] | None, roster: list[dict], q
         "statusFlags": flags,
         "nightly": main_nightly,
         "timeoutsRouted": timeouts,
+        "itemRefusals": item_refusals(),
         "wedged": found,
         "wedgeFiled": filed,
         "branchesAt": branches_at,

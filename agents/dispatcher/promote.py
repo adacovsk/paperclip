@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from unreachable import skip_unreachable  # noqa: E402
+from unreachable import skip_item  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 COORDINATOR = HERE.parent / "coordinator"
@@ -337,7 +337,7 @@ def promote(api, agents: dict, project: Path, pr_heads: dict[str, str]) -> tuple
     promoted = judged = 0
     statuses: dict[str, str | None] = {}
     for issue in backlog:
-        with skip_unreachable(f"promote {issue['identifier']}"):
+        with skip_item(f"promote {issue['identifier']}"):
             if promoted >= budget:
                 break
             body = api.get(f"/issues/{issue['id']}").get("description") or ""

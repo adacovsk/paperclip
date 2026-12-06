@@ -97,7 +97,7 @@ import cancelled_prs  # noqa: E402
 import dedupe  # noqa: E402
 import issue_links  # noqa: E402
 import promote as promotion  # noqa: E402
-from unreachable import ApiUnreachable, skip_unreachable, subprocess_words, transport_failure  # noqa: E402
+from unreachable import ApiUnreachable, skip_item, skip_unreachable, subprocess_words, transport_failure  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("mechanical", HERE.parent / "facilitator" / "mechanical.py")
 facilitator = importlib.util.module_from_spec(_spec)
@@ -1341,7 +1341,7 @@ def cancel_orphan_stages(api: Api) -> list[str]:
         if not stage_of(stage) or not stage.get("parentId"):
             continue
         pid = stage["parentId"]
-        with skip_unreachable(f"cancel  {stage['identifier']}"):
+        with skip_item(f"cancel  {stage['identifier']}"):
             if pid not in parents:
                 parents[pid] = None  # stays None if the read below gets no answer
                 parents[pid] = api.get(f"/issues/{pid}")
@@ -1393,7 +1393,7 @@ def sweep(api: Api, project: Path) -> None:
 
     def load(parent: dict):
         """(parent, children, git state), or None when a read got no answer: that parent waits a sweep."""
-        with skip_unreachable(f"stage   {parent['identifier']}"):
+        with skip_item(f"stage   {parent['identifier']}"):
             children = api.issues(parentId=parent["id"])
             if live_stage(ordered_stages(children)):
                 return parent, children, None  # a stage is live: no git read needed
@@ -1507,7 +1507,7 @@ def sweep(api: Api, project: Path) -> None:
     with skip_unreachable("held-verifies"):
         held_verifies = verify_queue(api.issues(status="todo,in_review"), agents)
     for held in sorted(held_verifies, key=lambda v: v["createdAt"]):
-        with skip_unreachable(f"verify  {held['identifier']}"):
+        with skip_item(f"verify  {held['identifier']}"):
             if not held.get("assigneeAgentId"):
                 body = api.get(f"/issues/{held['id']}").get("description") or ""
                 if HELD_VERIFY not in body:
@@ -1541,7 +1541,7 @@ def sweep(api: Api, project: Path) -> None:
             repair.append(max(live, key=lambda i: i["createdAt"])["identifier"] if live else None)
         return repair[0]
     for parent, children, git_st in sorted(loaded if judged_stages else [], key=lambda t: t[0]["createdAt"]):
-        with skip_unreachable(f"stage   {parent['identifier']}") as judged:
+        with skip_item(f"stage   {parent['identifier']}") as judged:
             if git_st is None:
                 continue
             branch = f"task/{parent['identifier']}"
@@ -1803,7 +1803,7 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
         if stage_of(v) == "verify" and (v.get("parentId") or is_main_repair(v))
     ]
     for verify in verifies:
-        with skip_unreachable(f"sentinel {verify['identifier']}"):
+        with skip_item(f"sentinel {verify['identifier']}"):
             repair = not verify.get("parentId")
             parent_issue = None if repair else api.get(f"/issues/{verify['parentId']}")
             parent = verify["identifier"] if repair else parent_issue["identifier"]
@@ -2458,7 +2458,7 @@ def merge_main_repairs(api: Api, project: Path, prs: list[dict]) -> None:
     for pr, identifier in main_repair_candidates(prs):
         # Per PR: a status read or a merge that fails costs that PR. A merge that
         # timed out may still have landed; the next sweep's PR listing says which.
-        with skip_unreachable(f"merge   #{pr['number']}"):
+        with skip_item(f"merge   #{pr['number']}"):
             issue = api.get(f"/issues/{identifier}")
             if not issue or issue.get("status") in ("done", "cancelled") or needs_architect(issue) != "main-repair":
                 continue
