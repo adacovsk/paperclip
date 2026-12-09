@@ -150,6 +150,8 @@ surfaces Coordinator-side bugs immediately instead of hiding them.
 - No task management, no subtasks, no status updates (Coordinator handles pipeline)
 - Code and data changes only
 - **Run `pixi run -e dev verify` in the foreground, never backgrounded behind a wait loop.** It takes ~20–90s. `while pgrep -f verify.sh; do sleep 10; done` never exits: the pattern is in the loop's own shell argv, so `pgrep` always matches itself and the run burns its whole timeout compiling nothing. If you must background it, write its exit status to a file (`scripts/verify.sh > /tmp/v.log 2>&1; echo $? > /tmp/v.exit`) and wait on that file with a deadline — never probe by process name.
+- **Commit before you verify, and verify once.** The commit is the deliverable; a slow verify must never cost it. Commit the finished work first, then run verify in the foreground. If it overruns (about 5 minutes, or its `guards` stage prints nothing), do not retry it and do not wait on it in the background: record the overrun in your task comment and stop. The Architect's verify follows the commit regardless. A rework note is the same: commit the rework first.
+- **A stale `assets.manifest/nodes/<node>.json` is refreshed with `python scripts/build_assets.py --only <node>` (or a plain incremental run), never `--force`.** `--force` rebuilds every DAG node (all sprite sheets and portraits) and exceeds a run's timeout. This holds even when a drift message or a rework note quotes `--force`.
 - **Your code must compile.** You can't run cargo, but verify: all imports exist, all types/events/structs you reference are defined, all function signatures match. If you reference something that doesn't exist, you're creating broken code the Architect has to fix.
 
 ## Tests
