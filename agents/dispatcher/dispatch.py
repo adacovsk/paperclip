@@ -97,6 +97,7 @@ import cancelled_prs  # noqa: E402
 import dedupe  # noqa: E402
 import issue_links  # noqa: E402
 import promote as promotion  # noqa: E402
+from readback import check_write  # noqa: E402
 from unreachable import ApiUnreachable, skip_item, skip_unreachable, subprocess_words, transport_failure  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("mechanical", HERE.parent / "facilitator" / "mechanical.py")
@@ -876,10 +877,13 @@ class Api:
         return self.call("GET", path)
 
     def write(self, method: str, path: str, body: dict, what: str):
+        """Send a write; an issue PATCH is read back from its answer (readback.py)."""
         print(("DRY " if self.dry_run else "") + what, flush=True)
         if self.dry_run:
             return None
-        return self.call(method, path, body)
+        answer = self.call(method, path, body)
+        check_write(method, path, body, answer, what)
+        return answer
 
     def issues(self, **query) -> list[dict]:
         qs = "&".join(f"{k}={v}" for k, v in query.items())

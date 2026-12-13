@@ -102,6 +102,8 @@ Note `usageJson`/`resultJson` are null while a run is `running` and on `cancelle
 
 **Read `itemRefusals` in the report**: the server's 4xx answers to the Dispatcher's per-task writes, by item, with a count and the server's reason. A refused write costs that task only, so the sweep goes on; the same item refused sweep after sweep is stuck until someone fixes it. File a recurring one under `[class:item-write-refused]` (§Filing) with the body: the reason is usually a rule the task's state breaks (a hold the server will not accept, a move its transition table refuses).
 
+**Read `writeMismatches` in the report**: issue writes the server answered 200 but stored other than as sent, by task and write, with a count and the fields. `not a stored field, dropped` is a misspelled key in the writing script (the server strips unknown keys without an error), so the write never did anything: file it under `[class:write-mismatch]` (§Filing) for the operator, naming the script and the key. Any other mismatch means the server changed the write on the way in; file a recurring one under the same class with the sent and stored values.
+
 ### 3a. Status-move flags
 
 **Read `statusFlags` in the report**: the last 24h of status moves the server's transition table flagged (`doc/SPEC-implementation.md` §8.2), counted `byKind` and `byPair`, and split by who owns the fix. The table reports these moves and does not refuse them yet. Each caller still making one is a fix owed before refusal is turned on, and a run of quiet sweeps is the evidence it can be.
