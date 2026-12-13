@@ -933,13 +933,13 @@ class OpenPrHeads(unittest.TestCase):
 
 
 class MergeMainRepairs(unittest.TestCase):
-    """A green, mergeable main-repair PR merges without the operator."""
+    """An open, mergeable main-repair PR merges without the operator, before its verify."""
 
     def pr(self, **kw):
         return {"number": 7, "title": "ci-fix: abc1234 — main is red", "body": "", "headRefName": "task/AA-9",
                 "headRefOid": "f" * 40, "isDraft": False, "mergeable": "MERGEABLE", **kw}
 
-    def test_candidates_are_ready_mergeable_task_prs_reading_as_main_repair(self):
+    def test_candidates_are_mergeable_task_prs_reading_as_main_repair_drafts_included(self):
         prs = [
             self.pr(),
             self.pr(number=8, title="Add a spell", body="## Why\nMain-repair: origin/main x is red"),
@@ -948,30 +948,29 @@ class MergeMainRepairs(unittest.TestCase):
             self.pr(number=11, title="Add a spell"),
             self.pr(number=12, headRefName="planner/roadmap"),
         ]
-        self.assertEqual([p["number"] for p, _ in dispatch.main_repair_candidates(prs)], [7, 8])
+        self.assertEqual([p["number"] for p, _ in dispatch.main_repair_candidates(prs)], [7, 8, 9])
 
-    def run_merge(self, issue, green=True, rc=0):
+    def run_merge(self, issue, rc=0, **pr):
         api = mock.Mock(dry_run=False)
         api.get.return_value = issue
         done = mock.Mock(returncode=rc, stdout="op-merge #7: merged fffffffff\n", stderr="")
-        with mock.patch.object(dispatch, "verify_green", return_value=green), \
-                mock.patch.object(dispatch.subprocess, "run", return_value=done) as run:
-            dispatch.merge_main_repairs(api, Path("."), [self.pr()])
+        with mock.patch.object(dispatch.subprocess, "run", return_value=done) as run:
+            dispatch.merge_main_repairs(api, Path("."), [self.pr(**pr)])
         return api, run
 
     def issue(self, **kw):
         return {"id": "u-9", "identifier": "AA-9", "status": "in_review", "title": "ci-fix: abc1234 — main is red",
                 "labels": [{"name": "ci-failure"}], "description": "", **kw}
 
-    def test_green_main_repair_merges_through_op_merge(self):
+    def test_main_repair_merges_through_op_merge_without_reading_its_build(self):
         api, run = self.run_merge(self.issue())
         self.assertTrue(run.call_args.args[0][0].endswith("architect/op-merge.sh"))
         self.assertEqual(run.call_args.args[0][1:], ["7"])
         api.write.assert_called_once()
 
-    def test_no_green_status_no_merge(self):
-        api, run = self.run_merge(self.issue(), green=False)
-        run.assert_not_called()
+    def test_a_draft_main_repair_is_handed_to_op_merge(self):
+        api, run = self.run_merge(self.issue(), isDraft=True)
+        self.assertEqual(run.call_args.args[0][1:], ["7"])
 
     def test_a_task_that_is_not_main_repair_is_left_to_the_operator(self):
         api, run = self.run_merge(self.issue(title="Add a spell", labels=[]))
