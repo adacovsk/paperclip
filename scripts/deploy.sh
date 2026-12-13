@@ -18,20 +18,30 @@
 # anything else still deploys what the pull brought in.
 #
 # Usage: deploy.sh [--wait MINUTES] [--restart] [--dry-run]
-#   --wait MINUTES  before restarting, wait up to MINUTES for no agent run to be
-#                   in flight. A run a restart kills is retried, but the retry
-#                   re-pays its whole context load.
+#   --wait MINUTES  before restarting, drain dispatch and wait up to MINUTES
+#                   (default 90) for no agent run to be in flight; 0 restarts at
+#                   once. A run a restart kills is retried, but the retry re-pays
+#                   its whole context load.
+#
+# The drain (POST /api/instance/dispatch-drain) stops the server starting queued
+# runs, so the runs in flight finish and are not replaced; waiting without it
+# rarely reached zero, because the pipeline dispatches continuously. Wakes still
+# queue while it is on and start once the new server boots. It is lifted if
+# this script exits before the restart, and expires on its own shortly after
+# the wait, so a deploy that dies mid-wait does not leave dispatch held.
 #   --restart       restart even when the change does not need one
 #   --dry-run       say what would be done and do none of it
 # Env: PAPERCLIP_UNIT (default paperclip.service), PAPERCLIP_API_URL
-#      (default http://127.0.0.1:3100), PAPERCLIP_DEPLOY_BRANCH (default master)
+#      (default http://127.0.0.1:3100), PAPERCLIP_DEPLOY_BRANCH (default master),
+#      DEPLOY_POLL_SECONDS (default 20, how often the wait re-counts)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UNIT="${PAPERCLIP_UNIT:-paperclip.service}"
 API="${PAPERCLIP_API_URL:-http://127.0.0.1:3100}"
 BRANCH="${PAPERCLIP_DEPLOY_BRANCH:-master}"
-WAIT_MINUTES=0
+WAIT_MINUTES=90
+POLL_SECONDS="${DEPLOY_POLL_SECONDS:-20}"
 FORCE_RESTART=0
 DRY=0
 
@@ -121,23 +131,65 @@ if [ "$restart" = 0 ]; then
   exit 0
 fi
 
+DRAIN_URL="$API/api/instance/dispatch-drain"
+DRAINING=0
+
+# The runs a restart would kill. With the drain on, the server counts them
+# (detached runs execute outside it and survive a restart, so they are left
+# out); a server too old to drain is counted from live-runs instead.
 in_flight() {
-  curl -fsS --max-time 10 "$API/api/live-runs" 2>/dev/null \
-    | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if r.get("status") == "running"))' 2>/dev/null \
-    || echo "?"
+  if [ "$DRAINING" = 1 ]; then
+    curl -fsS --max-time 10 "$DRAIN_URL" 2>/dev/null \
+      | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["inFlight"]))' 2>/dev/null \
+      || echo "?"
+  else
+    curl -fsS --max-time 10 "$API/api/live-runs" 2>/dev/null \
+      | python3 -c 'import json,sys; print(sum(1 for r in json.load(sys.stdin) if r.get("status") == "running" and r.get("invocationSource") != "detached_external"))' 2>/dev/null \
+      || echo "?"
+  fi
 }
 
+lift_drain() {
+  [ "$DRAINING" = 1 ] || return 0
+  curl -fsS --max-time 10 -X DELETE "$DRAIN_URL" >/dev/null 2>&1 || true
+}
+
+if [ "$WAIT_MINUTES" -gt 0 ]; then
+  # Past the wait by enough for the restart and boot; the server caps a drain at 6h.
+  drain_minutes=$(( WAIT_MINUTES + 15 > 360 ? 360 : WAIT_MINUTES + 15 ))
+  if [ "$DRY" = 1 ]; then
+    say "would drain dispatch for up to $drain_minutes minutes"
+  elif curl -fsS --max-time 10 -X POST -H 'content-type: application/json' \
+      -d "{\"minutes\":$drain_minutes,\"reason\":\"deploy $(git rev-parse --short HEAD)\"}" \
+      "$DRAIN_URL" >/dev/null 2>&1; then
+    DRAINING=1
+    # Lifted on any exit; after a restart it reaches the new server, where there
+    # is no drain to lift, and does nothing.
+    trap lift_drain EXIT
+    say "draining dispatch: no queued run starts until the restart"
+  else
+    say "the server cannot drain dispatch; waiting without it"
+  fi
+fi
+
 deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+last=""
 while :; do
   n="$(in_flight)"
   [ "$n" = 0 ] && break
+  if [ "$DRY" = 1 ] && [ "$WAIT_MINUTES" -gt 0 ]; then
+    say "would wait up to $WAIT_MINUTES minutes for $n agent run(s) in flight"
+    break
+  fi
   if [ "$(date +%s)" -ge "$deadline" ]; then
     if [ "$n" = "?" ]; then say "the server did not answer; restarting it"
     else say "$n agent run(s) in flight will be killed and retried"; fi
     break
   fi
-  say "$n agent run(s) in flight; waiting"
-  sleep 20
+  # Said when the count moves, not every poll: a drained wait runs for minutes.
+  [ "$n" != "$last" ] && say "$n agent run(s) in flight; waiting"
+  last="$n"
+  sleep "$POLL_SECONDS"
 done
 
 say "restarting $UNIT"
