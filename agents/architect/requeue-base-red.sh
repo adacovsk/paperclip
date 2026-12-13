@@ -280,7 +280,11 @@ for marker in "$S"/*.base-red; do
   # launches rather than re-reading the stale red and escalating again. The
   # cloud launch record goes too: with it and no sentinel the state reads as a
   # dead watcher, and resuming that waits on a verdict that was already read.
-  rm -f "$S/$task.exit" "$S/$task.cloud.verdict" "$S/$task.cloud.head" "$S/$task.cloud.launched"
+  # The delivery record goes with them. "Delivered, no sentinel" sent the woken
+  # Architect to the tail of `.cloud.log`, where it re-read the old red, wrote
+  # a fresh marker on the old base and escalated again, all without a build.
+  rm -f "$S/$task.exit" "$S/$task.cloud.verdict" "$S/$task.cloud.head" "$S/$task.cloud.launched" \
+        "$S/$task.cloud.delivered" "$S/$task.cloud.started"
   [ "$esc" != "$task" ] && rm -f "$S/$esc.exit"
   [ -n "$pred" ] && rm -f "$S/$pred.exit"
   # wakeOnDemand fires on an assignee CHANGE, so rewriting the same value does
