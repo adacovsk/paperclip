@@ -12,7 +12,9 @@
 # break, not by any move of main; a re-dispatch cut off between the null PATCH
 # and the re-assignment is finished by the next sweep; and a second concurrent
 # sweep backs off the lock. A verify held on its base-red is unassigned, and goes
-# to the Architect.
+# to the Architect. A commit is evidence for one requeue only: the range starts at
+# the main of the last requeue, so a re-escalation on the same old base waits for
+# a new commit; and a lowercase identifier matches only as a field or fn.
 #
 # Run: bash agents/architect/requeue-base-red.test.sh
 set -u
@@ -217,6 +219,47 @@ echo "$FX" > "$V/T-1.base"; echo 1 > "$V/T-1.exit"
 out="$(bash "$R")"
 [ -e "$V/T-1.base-red" ] && ! grep -q PATCH "$D/calls" \
   && ok "a build on the stamp still waits for a touching commit" || fail "built-on-stamp marker requeued: $out"
+
+# 9d. A lowercase identifier named only as a local variable → left blocked; the
+#     same word as a field → requeued.
+reset
+g reset -q --hard "$B"
+printf 'fn g() { for attack_total in 0..1 { let _ = attack_total; } }\n' > "$PAPERCLIP_PROJECT/src/other.rs"
+g add -A; g commit -q -m "a local of the same name"
+g update-ref refs/remotes/origin/main HEAD
+printf '%s\nT-1\nsrc/site.rs:1 E0063 missing field `attack_total` in initializer of `Ctx`\n' "$B" > "$V/T-1.base-red"
+echo 1 > "$V/T-1.exit"
+echo '[{"identifier":"T-1","id":"u1","status":"blocked","assigneeAgentId":"arch"}]' > "$D/issues.json"
+out="$(bash "$R")"
+[ -e "$V/T-1.base-red" ] && ! grep -q PATCH "$D/calls" \
+  && ok "a local variable sharing the field's name does not requeue" || fail "a bare-word match requeued: $out"
+printf 'struct Ctx { a: i16, attack_total: i16 }\n' > "$PAPERCLIP_PROJECT/src/def.rs"; g commit -q -am "add field"
+g update-ref refs/remotes/origin/main HEAD
+out="$(bash "$R")"
+case "$out" in *"requeued T-1"*"naming \`attack_total\`"*) ok "the field declaration still requeues";; *) fail "field declaration did not requeue: $out";; esac
+[ "$(cat "$V/T-1.requeued-at" 2>/dev/null)" = "$(g rev-parse HEAD)" ] \
+  && ok "a requeue records the main it was measured to" || fail "requeued-at not recorded"
+
+# 9e. The woken Architect re-escalates on the same old base without a rebuild,
+#     and main has not moved → left blocked: the commit that requeued it once
+#     must not requeue it again. A commit after the requeue that touches the
+#     break requeues it.
+: > "$D/calls"
+printf '%s\nT-1\nsrc/site.rs:1 E0063 missing field `attack_total` in initializer of `Ctx`\n' "$B" > "$V/T-1.base-red"
+echo "$B" > "$V/T-1.base"; echo 1 > "$V/T-1.exit"
+out="$(bash "$R")"
+[ -e "$V/T-1.base-red" ] && ! grep -q PATCH "$D/calls" \
+  && ok "a re-escalation on the old base is not requeued by the same commit" || fail "requeue loop: $out"
+case "$out" in *"since the last requeue"*) ok "reports main unchanged since the last requeue";; *) fail "no last-requeue report: $out";; esac
+printf 'y3\n' > "$PAPERCLIP_PROJECT/other.txt"; g add -A; g commit -q -m unrelated3
+g update-ref refs/remotes/origin/main HEAD
+out="$(bash "$R")"
+[ -e "$V/T-1.base-red" ] && ! grep -q PATCH "$D/calls" \
+  && ok "an unrelated merge after the requeue leaves it blocked" || fail "unrelated merge after requeue: $out"
+printf 'fn f() { let _ = Ctx { a: 0, attack_total: 0 }; }\n' > "$PAPERCLIP_PROJECT/src/site.rs"; g commit -q -am "fix site"
+g update-ref refs/remotes/origin/main HEAD
+out="$(bash "$R")"
+case "$out" in *"requeued T-1"*"touches src/site.rs"*) ok "a touching commit after the requeue requeues";; *) fail "post-requeue fix did not requeue: $out";; esac
 
 # 10. A pending record left by a killed sweep, verify still unassigned → re-assigned.
 reset

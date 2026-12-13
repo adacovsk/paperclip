@@ -48,6 +48,20 @@
 # 116 Architect runs, four per stranded verify, each coming back on the same
 # error. A marker with no recorded sites falls back to the sha test.
 #
+# A lowercase identifier counts only where it is declared or set: a field
+# (`name:`) or a `fn name`. A missing-field error quotes a plain word, and the
+# same word is any local variable's name; matched bare, an unrelated commit
+# that renamed a closure argument read as the repair.
+#
+# A REQUEUE IS MEASURED ONCE. The range starts at the `origin/main` of this
+# task's last requeue (`<task>.requeued-at`) when that is newer than the base.
+# A woken Architect can re-read the previous result instead of rebuilding, and
+# re-escalate on the same old base. Measured from that base, the same commit
+# matched on every sweep: verifies were requeued every ~40 s while `main` stood
+# still, each wake an Architect run on the same unchanged red, about 3,900 runs
+# in a day across a dozen verifies. Only a commit landing after the last
+# requeue can be new evidence that the break moved.
+#
 # ONE SWEEP AT A TIME. The Dispatcher and the Coordinator both run this, and two
 # overlapping sweeps toggled the same verify twice, 3 s apart. A non-blocking
 # `flock` makes a second sweep exit at once; the lock dies with its holder.
@@ -136,7 +150,7 @@ print(next((a["id"] for a in d if a.get("name") == "Architect"), ""))'
 # Prints a reason when `<sha>..origin/main` plausibly touches the recorded
 # break, nothing otherwise. Exit 2 when the marker records no sites.
 break_touched() { # marker task sha
-  local sites paths idents p hit
+  local sites paths idents p re hit
   sites="$(sed -n '3,$p' "$1")"
   [ -n "$sites" ] || return 2
   # A site is `<path>:<line> ...` for a compile error and `<path>:<key> ...` for a
@@ -153,7 +167,9 @@ break_touched() { # marker task sha
     [ -n "$hit" ] && { echo "$hit touches $(printf '%s' "$paths" | tr '\n' ' ')"; return 0; }
   fi
   for p in $idents; do
-    hit="$(git -C "$PAPERCLIP_PROJECT" log --format=%h -G "\\b$p\\b" "$3..$MAIN" -- '*.rs' 2>/dev/null | head -1)"
+    re="\\b$p\\b"
+    case "$p" in [a-z_]*) re="\\b$p[[:space:]]*:([^:]|\$)|\\bfn[[:space:]]+$p\\b" ;; esac
+    hit="$(git -C "$PAPERCLIP_PROJECT" log --format=%h -G "$re" "$3..$MAIN" -- '*.rs' 2>/dev/null | head -1)"
     [ -n "$hit" ] && { echo "$hit changes a line naming \`$p\`"; return 0; }
   done
   return 1
@@ -194,8 +210,17 @@ for marker in "$S"/*.base-red; do
      && git -C "$PAPERCLIP_PROJECT" merge-base --is-ancestor "$built" "$sha" 2>/dev/null; then
     from="$built"
   fi
+  last="$(sed -n 1p "$S/$task.requeued-at" 2>/dev/null)"
+  if [ -n "$last" ] && [ "$last" != "$from" ] \
+     && git -C "$PAPERCLIP_PROJECT" merge-base --is-ancestor "$from" "$last" 2>/dev/null; then
+    from="$last"
+  fi
   if [ "$from" = "$MAIN" ]; then
-    echo "$task: main unchanged since the base-red ($sha) — left blocked"
+    if [ "$from" = "$last" ]; then
+      echo "$task: main unchanged since the last requeue (${last:0:9}) — left blocked"
+    else
+      echo "$task: main unchanged since the base-red ($sha) — left blocked"
+    fi
     continue
   fi
   [ -e "$S/$task.requeue-pending" ] && continue   # still unfinished above; retried next pass
@@ -204,7 +229,7 @@ for marker in "$S"/*.base-red; do
     echo "$task: nothing in ${from:0:9}..${MAIN:0:9} touches the recorded break — left blocked"
     continue
   fi
-  [ "$from" != "$sha" ] && touched="${touched:+$touched; }built on ${from:0:9}, older than the marker's ${sha:0:9}"
+  [ "$from" = "$built" ] && [ "$from" != "$sha" ] && touched="${touched:+$touched; }built on ${from:0:9}, older than the marker's ${sha:0:9}"
   why="${touched:-origin/main moved and the marker records no failing site}"
   if [ "$DRY" = 1 ]; then
     echo "$task: would requeue $esc (base-red $sha, main now $MAIN; $why)"; continue
@@ -231,7 +256,7 @@ for marker in "$S"/*.base-red; do
   # the block it is about to write with nothing that can ever release it.
   case "$status" in
     done|cancelled)
-      rm -f "$S/$task.exit" "$S/$task.cloud.verdict" "$S/$task.cloud.head" "$S/$task.cloud.launched" "$marker"
+      rm -f "$S/$task.exit" "$S/$task.cloud.verdict" "$S/$task.cloud.head" "$S/$task.cloud.launched" "$S/$task.requeued-at" "$marker"
       echo "$task: cleared; $esc is $status — not re-dispatched"; continue ;;
     blocked) ;;
     "")
@@ -273,6 +298,9 @@ for marker in "$S"/*.base-red; do
     echo "$task: re-dispatch of $esc FAILED — marker kept; the next pass retries"
     continue
   fi
+  # Recorded once the verify is unassigned, which is the point of no return:
+  # a killed sweep is finished by the pending record, never re-decided.
+  printf '%s\n' "$MAIN" > "$S/$task.requeued-at"
   api POST "/issues/$id/comments" "{\"body\":\"Requeued by requeue-base-red.sh: this was blocked on breakage already on main (origin/main $sha). origin/main is now $MAIN ($why), so the stale result was deleted and the verify re-dispatched; the relaunch rebases onto it.\"}" >/dev/null || true
   if api PATCH "/issues/$id" "{\"assigneeAgentId\":\"$assignee\"}" >/dev/null; then
     # The marker goes last: until the wake has fired it is the only record
