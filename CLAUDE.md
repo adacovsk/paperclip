@@ -43,8 +43,13 @@ discarding a 12-minute Worker run. A lost run is retried, but the retry re-pays
 the whole context load. So:
 
 - **Pulling the live checkout deploys nothing.** `pnpm deploy:live` pulls, then
-  installs, rebuilds the UI and restarts only when the change needs each
-  (`--wait N` holds the restart until no run is in flight). An `agents/**` change
+  installs, rebuilds the UI and restarts only when the change needs each. Before
+  a restart it **drains dispatch** (no queued run starts) and waits up to 90
+  minutes (`--wait N`; `0` restarts at once) for the runs in flight to finish.
+  Waiting without the drain rarely reached zero, because the pipeline replaces
+  every run that ends: one hour-long wait still found four in flight and killed
+  them. Queued wakes start once the new server boots. A drain is process-local
+  and has a deadline, so a deploy that dies mid-wait does not hold dispatch. An `agents/**` change
   needs none of them: those scripts are read from the checkout each time they run.
   "Needs" is judged against the commit each step last ran at (stamps under
   `.git/paperclip-deploy/`), so a checkout already pulled by something else still

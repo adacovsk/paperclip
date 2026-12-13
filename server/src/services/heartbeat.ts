@@ -23,6 +23,7 @@ import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
 import { getRunLogStore, type RunLogHandle } from "./run-log-store.js";
 import { getServerAdapter, runningProcesses } from "../adapters/index.js";
+import { isDraining } from "./dispatch-drain.js";
 import type { AdapterExecutionResult, AdapterInvocationMeta, AdapterSessionCodec, UsageSummary } from "../adapters/index.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { parseObject, asBoolean, asNumber, appendWithCap, MAX_EXCERPT_BYTES } from "../adapters/utils.js";
@@ -2040,6 +2041,14 @@ export function heartbeatService(db: Db) {
         await cancelRunInternal(run.id, "Cancelled because the target issue is no longer assigned");
         return null;
       }
+    }
+
+    // A deploy is waiting for the runs in flight to finish before it restarts
+    // the server (see dispatch-drain.ts). Like a usage limit, the run stays
+    // queued: the restart, or the drain's end, starts it.
+    if (isDraining()) {
+      logger.debug({ runId: run.id, agentId: run.agentId }, "leaving run queued — dispatch is draining for a deploy");
+      return null;
     }
 
     const budgetBlock = await budgets.getInvocationBlock(run.agentId, {
@@ -4525,7 +4534,12 @@ export function heartbeatService(db: Db) {
         // STALE_QUEUED_EXECUTION_LOCK_MS: without this, a queued run that can
         // never start (paused agent, saturated maxConcurrentRuns) holds the
         // issue undispatchable forever, because no other path expires it.
-        const staleQueuedLockCutoff = new Date(Date.now() - STALE_QUEUED_EXECUTION_LOCK_MS);
+        // Not while dispatch is draining: every queued run is held then, and it
+        // starts once the drain ends, so its lock is not stale. Aging it out
+        // would let a second wake queue a duplicate run for the same issue.
+        const staleQueuedLockCutoff = isDraining()
+          ? new Date(0)
+          : new Date(Date.now() - STALE_QUEUED_EXECUTION_LOCK_MS);
         if (
           activeExecutionRun &&
           activeExecutionRun.status === "queued" &&

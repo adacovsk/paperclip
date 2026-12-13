@@ -12,19 +12,31 @@ setup() {
   rm -rf "$TMP/origin" "$TMP/live" "$TMP/bin" "$TMP/calls"
   mkdir -p "$TMP/bin"
   : > "$TMP/calls"
-  for tool in pnpm systemctl; do
-    printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n' "$tool" "$TMP" > "$TMP/bin/$tool"
-  done
-  # live-runs answers with $RUNNING running runs; health always answers.
+  printf '#!/bin/sh\necho "pnpm $*" >> "%s/calls"\n' "$TMP" > "$TMP/bin/pnpm"
+  # systemctl fails when $TMP/systemctl-fails exists.
+  printf '#!/bin/sh\necho "systemctl $*" >> "%s/calls"\n[ ! -f "%s/systemctl-fails" ]\n' "$TMP" "$TMP" > "$TMP/bin/systemctl"
+  # live-runs and the drain answer with $TMP/running runs in flight; each drain
+  # count drops one when $TMP/finishing exists (runs ending, none replacing them).
+  # $TMP/nodrain is a server too old to drain. Health always answers.
   cat > "$TMP/bin/curl" <<STUB
 #!/bin/sh
+n=\$(cat "$TMP/running" 2>/dev/null || echo 0)
 case "\$*" in
-  *live-runs*) n=\$(cat "$TMP/running" 2>/dev/null || echo 0); i=0; printf '['; while [ \$i -lt \$n ]; do [ \$i -gt 0 ] && printf ','; printf '{"status":"running"}'; i=\$((i+1)); done; printf ']' ;;
+  *dispatch-drain*)
+    [ -f "$TMP/nodrain" ] && exit 22
+    case "\$*" in
+      *"-X POST"*) echo "drain on \$*" >> "$TMP/calls" ;;
+      *"-X DELETE"*) echo "drain off" >> "$TMP/calls" ;;
+      *) [ -f "$TMP/finishing" ] && [ "\$n" -gt 0 ] && echo \$((n-1)) > "$TMP/running" ;;
+    esac
+    printf '{"draining":null,"inFlight":%s}' "\$n" ;;
+  *live-runs*) i=0; printf '['; while [ \$i -lt \$n ]; do [ \$i -gt 0 ] && printf ','; printf '{"status":"running"}'; i=\$((i+1)); done; printf ']' ;;
   *) printf '{"status":"ok"}' ;;
 esac
 STUB
   chmod +x "$TMP/bin/"*
   echo 0 > "$TMP/running"
+  rm -f "$TMP/nodrain" "$TMP/finishing" "$TMP/systemctl-fails"
   git init -q -b master "$TMP/origin"
   ( cd "$TMP/origin" && git config user.email t@t && git config user.name t \
     && mkdir -p scripts agents server ui && cp "$HERE/deploy.sh" scripts/ \
@@ -45,7 +57,7 @@ push() {  # push <path>...: change each path on origin
   ( cd "$TMP/origin" && for p in "$@"; do echo "$RANDOM" >> "$p"; done && git add -A && git commit -q -m change )
 }
 
-deploy() { ( cd "$TMP/live" && PATH="$TMP/bin:$PATH" ./scripts/deploy.sh "$@" ) > "$TMP/out" 2>&1; }
+deploy() { ( cd "$TMP/live" && PATH="$TMP/bin:$PATH" DEPLOY_POLL_SECONDS=0 ./scripts/deploy.sh "$@" ) > "$TMP/out" 2>&1; }
 
 check() {  # check <name> <condition...>
   local name="$1"; shift
@@ -53,6 +65,7 @@ check() {  # check <name> <condition...>
 }
 called() { grep -q "$1" "$TMP/calls"; }
 not_called() { ! grep -q "$1" "$TMP/calls"; }
+not_said() { ! grep -q "$1" "$TMP/out"; }
 at_origin() { [ "$(git -C "$TMP/live" rev-parse HEAD)" = "$(git -C "$TMP/origin" rev-parse HEAD)" ]; }
 
 setup; push agents/a; deploy
@@ -91,9 +104,34 @@ check "an untracked file does not block the deploy" called "systemctl --user res
 setup; push server/s; git -C "$TMP/live" checkout -q -b other; deploy
 check "another branch is not the live checkout" grep -q "not the live checkout" "$TMP/out"
 
-setup; push server/s; echo 2 > "$TMP/running"; deploy
-check "runs in flight are named, then the restart goes ahead" grep -q "2 agent run(s) in flight will be killed and retried" "$TMP/out"
-check "runs in flight do not stop a deploy without --wait" called "systemctl --user restart"
+setup; push server/s; echo 2 > "$TMP/running"; deploy --wait 0
+check "with --wait 0, runs in flight are named, then the restart goes ahead" grep -q "2 agent run(s) in flight will be killed and retried" "$TMP/out"
+check "with --wait 0, runs in flight do not hold the restart" called "systemctl --user restart"
+check "--wait 0 does not drain" not_called "drain on"
+
+setup; push server/s; echo 3 > "$TMP/running"; touch "$TMP/finishing"; deploy
+check "a deploy drains dispatch before it waits" called "drain on"
+check "the drain outlasts the default 90-minute wait" called '"minutes":105'
+check "a drained wait restarts once the runs in flight finish" called "systemctl --user restart"
+check "a drained wait kills nothing" not_said "will be killed"
+check "the wait says the count once per change" test "$(grep -c "in flight; waiting" "$TMP/out")" = 3
+
+setup; push server/s; deploy --wait 400
+check "a drain is capped at six hours" called '"minutes":360'
+
+setup; push server/s; touch "$TMP/systemctl-fails"; deploy
+check "a deploy that fails before the server is back lifts the drain" called "drain off"
+
+setup; push server/s; touch "$TMP/nodrain"; deploy
+check "a server that cannot drain is said so" grep -q "cannot drain dispatch" "$TMP/out"
+check "a server that cannot drain still restarts" called "systemctl --user restart"
+
+setup; push agents/a; deploy
+check "a change that needs no restart does not drain" not_called "drain on"
+
+setup; push server/s; echo 2 > "$TMP/running"; deploy --dry-run
+check "--dry-run does not drain" not_called "drain on"
+check "--dry-run says it would wait for the runs in flight" grep -q "would wait up to 90 minutes for 2 agent run(s) in flight" "$TMP/out"
 
 setup; push server/s; external_pull; deploy
 check "a server change pulled by something else still restarts" called "systemctl --user restart"
