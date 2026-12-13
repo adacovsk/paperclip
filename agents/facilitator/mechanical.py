@@ -618,6 +618,19 @@ def item_refusals() -> dict:
     return {k: v for k, v in found.items() if now - v.get("lastAt", 0) <= DIGEST_SECONDS}
 
 
+def write_mismatches() -> dict:
+    """Issue writes of the last day that did not land as sent (the Dispatcher's readback.py), by write.
+
+    Read from the file for the reason `item_refusals` is.
+    """
+    try:
+        found = json.loads((STATE_DIR / "write-mismatches.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    now = time.time()
+    return {k: v for k, v in found.items() if now - v.get("lastAt", 0) <= DIGEST_SECONDS}
+
+
 # --------------------------------------------------------------------------- §2c Worker timeouts
 
 
@@ -1001,6 +1014,7 @@ def sweep(api, project: Path, open_heads: set[str] | None, roster: list[dict], q
         "nightly": main_nightly,
         "timeoutsRouted": timeouts,
         "itemRefusals": item_refusals(),
+        "writeMismatches": write_mismatches(),
         "wedged": found,
         "wedgeFiled": filed,
         "branchesAt": branches_at,
