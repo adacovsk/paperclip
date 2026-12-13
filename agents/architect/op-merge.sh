@@ -27,6 +27,26 @@
 #                                       lane refuses the build
 # It never resolves a conflict and never runs cargo itself.
 #
+# MAIN-REPAIRS MERGE BEFORE THEIR VERIFY. A PR whose title is `ci-fix:` or whose
+# body carries a `Main-repair:` line exists to make a red `main` green, and that
+# red gates every other verify and merge in the repo. Waiting for its own green
+# build held each repair hours past the commit that fixed it: one merged three
+# and a half hours after its fix was committed, another twelve and a half. Meanwhile
+# every verify that synced onto the red `main` failed on the same break and was
+# requeued, which became the bulk of a day's agent usage. A merge of a repair
+# can only cost a `main` that is already red. So once the repair is pushed with
+# a PR open (a draft opens when the Worker's stage ends or its verify launches),
+# it merges right away. Only the checks that need no cargo stand in front of it:
+# the PR merges cleanly, it changes something, it adds no lint or test
+# suppression (suppressions.sh) and deletes no file, and the project's landing
+# gate is green on the head. A draft gets its real body and is marked ready.
+# After the merge its build has nobody to report to, so it is reaped
+# (reap-verify.sh pr-merged), and merge-sweep.py closes the task. A break the
+# repair did not fix is found the way the first one was: the verifies that
+# build on the new `main` record base-red markers, and those file the next
+# repair. A head refused once is not re-gated until it changes
+# (`<task>.early-merge-refused`), because the Dispatcher calls this every sweep.
+#
 # Usage:  op-merge.sh <pr>...        each PR in the order given
 # Exit:   0  every PR named was merged
 #         3  nothing is wrong, but at least one PR is not merged yet: its build
@@ -36,7 +56,8 @@
 # Env:    PAPERCLIP_PROJECT (required), XDG_CACHE_HOME,
 #         ARCHITECT_CLOUD_LANE (default 1 here: the operator asked for a build;
 #         unset or 0 builds locally),
-#         OP_MERGE_GH / OP_MERGE_LAND / OP_MERGE_RELAUNCH / OP_MERGE_CENSUS (test seams).
+#         OP_MERGE_GH / OP_MERGE_LAND / OP_MERGE_RELAUNCH / OP_MERGE_CENSUS /
+#         OP_MERGE_GATE / OP_MERGE_BODY / OP_MERGE_BODY_CHECK / OP_MERGE_REAP (test seams).
 set -uo pipefail
 
 [ "$#" -ge 1 ] || { echo "usage: ${0##*/} <pr>..." >&2; exit 2; }
@@ -45,6 +66,7 @@ GH="${OP_MERGE_GH:-gh}"
 LAND="${OP_MERGE_LAND:-$HERE/land.sh}"
 RELAUNCH="${OP_MERGE_RELAUNCH:-$HERE/relaunch-verify.sh}"
 CENSUS="${OP_MERGE_CENSUS:-$HERE/verify-census.sh}"
+REAP="${OP_MERGE_REAP:-$HERE/reap-verify.sh}"
 PROJECT="${PAPERCLIP_PROJECT:?set PAPERCLIP_PROJECT}"
 S="${XDG_CACHE_HOME:-$HOME/.cache}/paperclip-verify"
 export ARCHITECT_CLOUD_LANE="${ARCHITECT_CLOUD_LANE:-1}"
@@ -66,6 +88,61 @@ pr_fields() {
 verify_state() {
   "$GH" api "repos/$REPO/commits/$1/status" \
     --jq "[.statuses[] | select(.context == \"$CONTEXT\")][0].state // empty" 2>/dev/null
+}
+
+pr_body() { "$GH" pr view "$1" --repo "$REPO" --json body --jq .body; }
+
+# The project's landing gate (no cargo), the same one land.sh runs.
+gate() {
+  if [ -n "${OP_MERGE_GATE:-}" ]; then "$OP_MERGE_GATE" "$1"; return; fi
+  "$HERE/verify-sem.sh" pixi run -e dev verify --head "$1"
+}
+ready_body() {
+  if [ -n "${OP_MERGE_BODY:-}" ]; then "$OP_MERGE_BODY" "$1"; return; fi
+  pixi run -e dev python scripts/generate_pr_body.py "$1"
+}
+body_check() { # title body-file branch
+  if [ -n "${OP_MERGE_BODY_CHECK:-}" ]; then "$OP_MERGE_BODY_CHECK" "$1" "$2"; return; fi
+  pixi run -e dev python scripts/check_pr_body.py --head-ref "$3" --title "$1" --body-file "$2"
+}
+
+# The main-repair merge, before any build (see MAIN-REPAIRS above). Same exits as one().
+early_merge() { # pr task branch sha mergeable draft title
+  local pr="$1" task="$2" branch="$3" sha="$4" mergeable="$5" draft="$6" title="$7"
+  local refused="$S/$task.early-merge-refused" base sup del B
+  case "$mergeable" in
+    MERGEABLE) ;;
+    UNKNOWN) say "main-repair: GitHub has not computed mergeability yet"; return 3 ;;
+    *) say "main-repair is ${mergeable:-unreadable} with main: it needs a resolve before it can merge"; return 1 ;;
+  esac
+  if [ "$(cat "$refused" 2>/dev/null)" = "$sha" ]; then
+    say "main-repair head ${sha:0:9} was already refused an early merge; a new head is gated again"; return 1
+  fi
+  git fetch -q origin main "$branch" 2>/dev/null || { say "cannot fetch origin"; return 1; }
+  git cat-file -e "$sha^{commit}" 2>/dev/null || { say "head ${sha:0:9} is not on origin/$branch"; return 1; }
+  base="$(git merge-base origin/main "$sha")" || { say "head ${sha:0:9} shares no history with main"; return 1; }
+  if git diff --quiet "$base" "$sha"; then say "main-repair head ${sha:0:9} changes nothing on main"; return 1; fi
+  refuse() { echo "$sha" > "$refused"; say "main-repair NOT merged early: $*"; return 1; }
+  mkdir -p "$S"
+  sup="$(bash "$HERE/suppressions.sh" "$base" "$sha")"
+  [ -z "$sup" ] || { refuse "it adds a lint or test suppression ($(head -1 <<< "$sup"))"; return 1; }
+  del="$(git diff --diff-filter=D --name-only "$base" "$sha")"
+  [ -z "$del" ] || { refuse "it deletes $(tr '\n' ' ' <<< "$del")"; return 1; }
+  gate "$sha" > "$S/$task.early-merge-gate.log" 2>&1 \
+    || { refuse "the landing gate is red on ${sha:0:9} (output in $task.early-merge-gate.log)"; return 1; }
+  if [ "$draft" = true ]; then
+    B="$S/$task.pr-body.md"
+    ready_body "$task" > "$B" 2>/dev/null || { say "could not build the ready body for $task"; return 1; }
+    printf -- '- merged before its verify: a main-repair merges once it is pushed (`op-merge.sh`); the landing gate is green on %s and cargo has not run on it\n' "${sha:0:9}" >> "$B"
+    body_check "$title" "$B" "$branch" >/dev/null 2>&1 || { say "check_pr_body.py rejected the ready body for $task"; return 1; }
+    "$GH" pr edit "$pr" --repo "$REPO" --body-file "$B" >/dev/null || { say "gh pr edit failed; still a draft"; return 1; }
+    "$GH" pr ready "$pr" --repo "$REPO" >/dev/null || { say "gh pr ready failed; still a draft"; return 1; }
+  fi
+  "$GH" pr merge "$pr" --repo "$REPO" --merge --match-head-commit "$sha" >/dev/null \
+    || { say "main-repair: the merge of ${sha:0:9} was refused"; return 1; }
+  rm -f "$refused"
+  "$REAP" "$task" pr-merged >/dev/null 2>&1 || say "WARNING: the verify build of $task was not reaped"
+  say "merged ${sha:0:9} before its verify (main-repair)"; return 0
 }
 
 # A cloud watcher or a local chain still building this task.
@@ -106,6 +183,15 @@ one() {
     # Green, but main moved against it since: falls through to a fresh build.
   fi
   [ -z "$landed" ] || { say "landed, but ${sha:0:9} still has no green $CONTEXT"; return 1; }
+
+  case "$branch" in task/*)
+    case "$title" in
+      ci-fix:*) early_merge "$pr" "$task" "$branch" "$sha" "$mergeable" "$draft" "$title"; return ;;
+    esac
+    if pr_body "$pr" | grep -qF 'Main-repair:'; then
+      early_merge "$pr" "$task" "$branch" "$sha" "$mergeable" "$draft" "$title"; return
+    fi ;;
+  esac
 
   wt="$(key_worktree "$task")"
   [ -n "$wt" ] || { say "no worktree has $branch checked out, so nothing here can build it"; return 1; }

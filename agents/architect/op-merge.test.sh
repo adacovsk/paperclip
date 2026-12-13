@@ -34,14 +34,21 @@ stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$DIR/$1"; chmod +x "$DIR/$1"
 # `gh pr view` answers from PR_*; `gh api .../status` from STATUS (re-read from a
 # file so a stubbed landing can turn it green mid-run).
 stub gh "case \"\$1 \$2\" in
-  'pr view') printf '%s\t%s\t%s\t%s\t%s\t%s\n' \"\${PR_STATE:-OPEN}\" \"\${PR_HEAD:-task/T-1}\" \"$SHA\" \"\${PR_MERGEABLE:-MERGEABLE}\" \"\${PR_DRAFT:-false}\" 'T-1 title' ;;
+  'pr view') case \"\$*\" in *'--json body '*) printf '%s\n' \"\${PR_BODY:-}\"; exit 0 ;; esac
+             printf '%s\t%s\t%s\t%s\t%s\t%s\n' \"\${PR_STATE:-OPEN}\" \"\${PR_HEAD:-task/T-1}\" \"\${PR_SHA:-$SHA}\" \"\${PR_MERGEABLE:-MERGEABLE}\" \"\${PR_DRAFT:-false}\" \"\${PR_TITLE:-T-1 title}\" ;;
   'pr merge') echo \"merge \$*\" >> $CALLS; exit \${MERGE_RC:-0} ;;
+  'pr edit'|'pr ready') echo \"\$1 \$2\" >> $CALLS ;;
   api*) cat $DIR/status 2>/dev/null ;;
 esac"
 stub land "echo \"land \$*\" >> $CALLS; [ -z \"\${LAND_GREENS:-}\" ] || echo success > $DIR/status; echo \"land \$1: \${LAND_SAYS:-PR confirmed}\"; exit \${LAND_RC:-0}"
 stub relaunch "echo \"relaunch \$* lane=\$ARCHITECT_CLOUD_LANE\" >> $CALLS; echo \"relaunch-verify \$1: \${RELAUNCH_SAYS:-relaunched in the cloud lane (first launch)}\"; exit \${RELAUNCH_RC:-0}"
 stub census 'exit ${CENSUS_RC:-1}'
-export OP_MERGE_GH="$DIR/gh" OP_MERGE_LAND="$DIR/land" OP_MERGE_RELAUNCH="$DIR/relaunch" OP_MERGE_CENSUS="$DIR/census"
+stub gate "echo \"gate \$*\" >> $CALLS; exit \${GATE_RC:-0}"
+stub body 'printf "## What changed\nx\n\n## Verification\n- y\n"'
+stub bodycheck "echo \"bodycheck \$1\" >> $CALLS; exit \${BODY_CHECK_RC:-0}"
+stub reap "echo \"reap \$*\" >> $CALLS"
+export OP_MERGE_GH="$DIR/gh" OP_MERGE_LAND="$DIR/land" OP_MERGE_RELAUNCH="$DIR/relaunch" OP_MERGE_CENSUS="$DIR/census" \
+  OP_MERGE_GATE="$DIR/gate" OP_MERGE_BODY="$DIR/body" OP_MERGE_BODY_CHECK="$DIR/bodycheck" OP_MERGE_REAP="$DIR/reap"
 
 run() { : > "$CALLS"; OUT="$(env "$@" bash "$SUT" 7 2>&1)"; RC=$?; }
 reset() { rm -f "$DIR/status" "$S"/T-1.*; }
@@ -171,6 +178,44 @@ reset; echo success > "$DIR/status"
 : > "$CALLS"; OUT="$(MERGE_RC=1 bash "$SUT" 7 8 2>&1)"; RC=$?
 check "exit" "$RC" 1
 check "both tried" "$(grep -c '^merge' "$CALLS")" 2
+
+echo "a main-repair draft with no build merges at once, after the no-cargo checks"
+reset
+run PR_DRAFT=true PR_TITLE='ci-fix: abc1234 — main is red'; check "exit" "$RC" 0
+check "gated, readied, merged at the head, reaped; never built" "$(cut -d' ' -f1,2 "$CALLS" | tr '\n' '|')" \
+  "gate $SHA|bodycheck ci-fix:|pr edit|pr ready|merge pr|reap T-1|"
+check "merge pinned to the head" "$(grep '^merge' "$CALLS")" "merge pr merge 7 --repo $DIR/origin --merge --match-head-commit $SHA"
+has "says it merged before the verify" "before its verify (main-repair)"
+grep -q 'merged before its verify' "$S/T-1.pr-body.md" && check "the ready body says so" 1 1 || check "the ready body says so" 0 1
+
+echo "a ready PR marked main-repair in its body merges without a body rewrite"
+reset
+run PR_BODY=$'## Why\nMain-repair: origin/main abc is red'; check "exit" "$RC" 0
+check "no edit or ready" "$(grep -cE '^pr (edit|ready)' "$CALLS")" 0
+check "merged" "$(grep -c '^merge' "$CALLS")" 1
+
+echo "a red landing gate refuses it once, and the same head is not gated again"
+reset
+run PR_TITLE='ci-fix: abc' GATE_RC=1; check "exit" "$RC" 1
+check "no merge" "$(grep -c '^merge' "$CALLS")" 0
+has "says the gate is red" "landing gate is red"
+run PR_TITLE='ci-fix: abc'; check "exit" "$RC" 1
+check "not gated again" "$(grep -c '^gate' "$CALLS")" 0
+has "says it was refused before" "already refused"
+
+echo "a main-repair that conflicts with main is not built and not merged"
+reset
+run PR_TITLE='ci-fix: abc' PR_MERGEABLE=CONFLICTING; check "exit" "$RC" 1
+check "nothing called" "$(wc -l < "$CALLS")" 0
+
+echo "a main-repair adding a suppression is refused before the gate"
+reset
+( cd .paperclip/worktrees/T-1 && git checkout -qb task/T-2 && printf '#[allow(dead_code)]\nfn f() {}\n' > a.rs \
+  && git add a.rs && git commit -qm sup && git push -q origin task/T-2 && git checkout -q task/T-1 )
+SUP="$(git rev-parse task/T-2)"
+run PR_TITLE='ci-fix: abc' PR_HEAD=task/T-2 PR_SHA="$SUP"; check "exit" "$RC" 1
+check "not gated, not merged" "$(grep -cE '^(gate|merge)' "$CALLS")" 0
+has "names the suppression" "suppression"
 
 echo "no arguments is usage"
 bash "$SUT" >/dev/null 2>&1; check "exit" "$?" 2

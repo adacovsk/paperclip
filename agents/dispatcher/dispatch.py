@@ -32,8 +32,9 @@ whole instruction set. This script runs those rows directly:
   base-red marker, main touched the break -> requeue the verify (requeue-base-red.sh)
   base-red markers from 2+ tasks on main    -> file one `ci-fix:` main-repair task,
                                              unless a live one already exists
-  main-repair PR ready, pipeline/verify     -> merge it (architect/op-merge.sh): a red
-    green on its head, mergeable               `main` gates every other merge
+  main-repair PR open (draft or ready),     -> merge it now, before its verify
+    mergeable                                  (architect/op-merge.sh): a red `main`
+                                               gates every other merge
   free Worker slots, promotion open         -> promote backlog (promote.py); candidates
                                              needing judgment go to the Coordinator
   verify sentinel not yet routed            -> settle it without a model, or wake the
@@ -2412,18 +2413,18 @@ def existing_main_repair(issues: list[dict], short: str) -> dict | None:
 
 
 TASK_HEAD = re.compile(r"^task/([A-Z][A-Z0-9]*-\d+)$")
-VERIFY_CONTEXT = "pipeline/verify"
 
 
 def main_repair_candidates(prs: list[dict]) -> list[tuple[dict, str]]:
-    """(PR, task identifier) for each ready, mergeable `task/*` PR that reads as a main-repair.
+    """(PR, task identifier) for each mergeable `task/*` PR, draft or ready, that reads as a main-repair.
 
-    The PR's title and body are copied from its task (`land.sh`, the landing
-    sweep), so they narrow the field without an issue read per open PR; the
-    task itself is still read before anything merges.
+    The PR's title and body are copied from its task (`open-draft.sh`, `land.sh`),
+    so they narrow the field without an issue read per open PR; the task itself
+    is still read before anything merges. A draft counts: it opens when the
+    repair's Worker stage ends or its verify launches, which is when it is done.
     """
     out = []
-    for pr in ready_prs(prs):
+    for pr in prs:
         m = TASK_HEAD.match(pr.get("headRefName") or "")
         if not m or pr.get("mergeable") != "MERGEABLE":
             continue
@@ -2432,32 +2433,18 @@ def main_repair_candidates(prs: list[dict]) -> list[tuple[dict, str]]:
     return out
 
 
-def verify_green(project: Path, sha: str) -> bool:
-    """`pipeline/verify` is `success` on exactly this commit."""
-    # The clone's own origin, spelled out: a bare `gh` in a fork acts on the parent.
-    origin = git(project, "remote", "get-url", "origin").strip()
-    repo = re.sub(r"\.git$", "", re.sub(r"^(git@|https://)github\.com[:/]", "", origin))
-    out = subprocess.run(
-        ["gh", "api", f"repos/{repo}/commits/{sha}/status",
-         "--jq", f'[.statuses[] | select(.context == "{VERIFY_CONTEXT}")][0].state // empty'],
-        cwd=project, capture_output=True, text=True, timeout=60,
-    )
-    return out.returncode == 0 and out.stdout.strip() == "success"
-
-
 def merge_main_repairs(api: Api, project: Path, prs: list[dict]) -> None:
-    """Merge every ready main-repair PR whose head carries a green `pipeline/verify`.
+    """Merge every open main-repair PR as soon as it is pushed, before its verify.
 
-    A red `main` gates every verify and every merge in the repo, and its repair
-    sat ready and green until an operator happened to read the board. The
-    repair's scope is fixed by the Architect's main-repair rules and the cloud
-    lane's `check_main_repair_edit` (no suppression, no deleted file or test, no
-    weakened assertion), and a green build of a tree rooted on `main` is the
-    whole bar it has to clear, so the merge waits on nothing a reader adds.
-    The merge itself goes through `op-merge.sh`, the operator's gate: it merges
-    only the exact head the status is on (`--match-head-commit`). Only a head
-    already green is handed to it, so this step never starts a build;
-    unbuilt or conflicting repairs stay on the ordinary landing path.
+    A red `main` gates every verify and every merge in the repo. Waiting for the
+    repair's own green build held it hours past the commit that fixed it, while
+    every verify that synced onto `main` failed on the same break. A repair can
+    only cost a `main` that is already red, so it merges as soon as its PR is
+    open. The merge goes through `op-merge.sh`, the one merge gate, which runs
+    the checks that need no cargo (clean merge, no suppression, no deleted file,
+    the landing gate), marks a draft ready, merges the exact head
+    (`--match-head-commit`) and reaps the build nobody will read. A head it
+    refused is not re-gated until it changes, so calling it every sweep is cheap.
     """
     for pr, identifier in main_repair_candidates(prs):
         # Per PR: a status read or a merge that fails costs that PR. A merge that
@@ -2467,9 +2454,7 @@ def merge_main_repairs(api: Api, project: Path, prs: list[dict]) -> None:
             if not issue or issue.get("status") in ("done", "cancelled") or needs_architect(issue) != "main-repair":
                 continue
             sha = pr["headRefOid"]
-            if not verify_green(project, sha):
-                continue
-            what = f"merge   #{pr['number']} {identifier}: main-repair, {VERIFY_CONTEXT} green on {sha[:9]}"
+            what = f"merge   #{pr['number']} {identifier}: main-repair at {sha[:9]}, before its verify"
             print(("DRY " if api.dry_run else "") + what, flush=True)
             if api.dry_run:
                 continue
@@ -2483,8 +2468,8 @@ def merge_main_repairs(api: Api, project: Path, prs: list[dict]) -> None:
             if out.returncode == 0:
                 api.write(
                     "POST", f"/issues/{issue['id']}/comments",
-                    {"body": f"Merged by the Dispatcher: main-repair with `{VERIFY_CONTEXT}` green on "
-                             f"`{sha[:9]}` (`op-merge.sh`).\n\n`{said}`"},
+                    {"body": f"Merged by the Dispatcher: main-repair at `{sha[:9]}`, merged as soon as it "
+                             f"was pushed rather than after its verify (`op-merge.sh`).\n\n`{said}`"},
                     f"  comment on {identifier}",
                 )
 
