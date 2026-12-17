@@ -1,6 +1,6 @@
 # Same Node as the app image (see the root Dockerfile for why it is pinned and
 # not `node:lts`: Node 25+ dropped the corepack this image enables).
-FROM node:24.22.3-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4 AS base
+FROM node:24.23.0-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS base
 RUN corepack enable
 
 # The same pinned agent CLIs as the app image, from docker/agent-clis.
