@@ -20,8 +20,11 @@
 #   <stage>.log     cargo's full output for that stage
 #   <stage>.exit    its exit status (137 = killed)
 #   exit            0 once every stage ran; 96-99 = environment, no verdict
+#   <stage>-timing.html  cargo's --timings report, for a stage that asks for one
 #   result.json     written last; its presence is what the Tester reads
 #   last-green      the newest origin/main SHA on which every stage passed
+#   timings.jsonl   one line per night, never reset: the test stage's build and
+#                   run seconds, so a trend survives each run's cleanup
 #
 # The verdict is also posted as a `tester/nightly` commit status on the SHA it
 # checked. A session asking "is main green?" starts at GitHub, where every
@@ -43,10 +46,11 @@ SEM="$HERE/../architect/cargo-sem.sh"
 #: it, so the two default-feature stages share dependency artifacts; the
 #: `--no-default-features` stage rebuilds dependencies, so it goes last. The test
 #: stage takes CGU_DIV=2 like the Architect's, whose memory figures
-#: cargo-sem.sh's slot count is derived from.
+#: cargo-sem.sh's slot count is derived from. `--timings` makes the test build
+#: report its time per compile unit; it changes no artifact and no verdict.
 STAGES=(
   "clippy-default||cargo clippy --all-targets -- -D warnings -A dead-code -A unused-imports"
-  "test|CARGO_SEM_CGU_DIV=2|cargo test --tests --no-fail-fast"
+  "test|CARGO_SEM_CGU_DIV=2|cargo test --tests --no-fail-fast --timings"
   "clippy-no-default-features||cargo clippy --no-default-features --all-targets -- -D warnings -A dead-code -A unused-imports"
 )
 #: The headless runs, `name|game arguments`; filled once the checkout exists.
@@ -58,7 +62,7 @@ if [ -f "$STATE/pid" ] && kill -0 "$(cat "$STATE/pid")" 2>/dev/null; then
   exit 0
 fi
 echo $$ > "$STATE/pid"
-rm -f "$STATE/result.json" "$STATE/exit" "$STATE"/*.exit "$STATE"/*.log
+rm -f "$STATE/result.json" "$STATE/exit" "$STATE"/*.exit "$STATE"/*.log "$STATE"/*-timing.html
 : > "$STATE/log"
 
 wake() {
@@ -124,6 +128,9 @@ finish() {
   if [ "$rc" -eq 0 ] && [ -n "$sha" ] && all_green; then
     echo "$sha" > "$STATE/last-green"
   fi
+  # Best effort, like the status: a trend line must not cost the Tester its wake.
+  [ -f "$STATE/result.json" ] && python3 "$HERE/parse-nightly.py" --history "$STATE/result.json" \
+    >> "$STATE/timings.jsonl" 2>/dev/null
   if [ -n "$sha" ] && [ -f "$STATE/result.json" ]; then
     local verdict
     verdict="$(status_from_result)"
@@ -233,6 +240,12 @@ for stage in "${STAGES[@]}"; do
   # cargo then prints as an ordinary compile failure.
   if [ "$rc" -ne 0 ] && grep -qE "signal: (9|15)|terminated by signal (9|15)" "$STATE/$name.log"; then rc=137; fi
   echo "$rc" > "$STATE/$name.exit"
+  # cargo also writes a timestamped copy of every --timings report, one more each
+  # night; keep the latest beside the stage's log and drop the copies.
+  if [ -f target/cargo-timings/cargo-timing.html ]; then
+    mv target/cargo-timings/cargo-timing.html "$STATE/$name-timing.html"
+    rm -f target/cargo-timings/cargo-timing-*.html
+  fi
   if [ "$name" = game-build ] && [ "$rc" -eq 0 ]; then run_headless & HEADLESS_PID=$!; fi
 done
 # A red build leaves the headless stages without exit files: "not run", no verdict.
