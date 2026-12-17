@@ -64,6 +64,7 @@ Read `~/.cache/paperclip-tester/result.json`:
 | `stages.test.failed` | `{target, test, output}` per failing test; `output` is the panic message |
 | `stages.test.results` | each target's `test result:` line, as `<target>: <line>` |
 | `stages.test.compile_errors` | errors that stopped a test target from building |
+| `stages.test.timings` | where the test stage's time went: `build_seconds` (cargo's own build time), `run_seconds` and `run` (each target's test count and run seconds, slowest first), and `compile_units` (the slowest units from cargo's `--timings` report; they build in parallel, so they overlap and do not sum to the build). Observations only: they never file or close an issue |
 | `stages.test.complete` | `true` only when every test target built and ran; `false` means absence from `failed` proves nothing |
 | `stages.game-build.diagnostics` | errors that stopped the game binary building; a red build leaves every headless stage not run |
 | `stages.smoke`, `stages.scenario-<name>` | the headless runs, in parallel once `game-build` is green: `smoke` boots the game to `InGame`, each `scenario-<name>` drives the project's `scripts/smoke/<name>.smoke` through it. `cause` holds the panic and assertion lines, `log_tail` the end of the run. **Any non-zero exit but `137` is a finding**: the game exits `101` on a panic, and a crash may exit otherwise |
@@ -167,8 +168,9 @@ Planner has labelled `roadmapped` is still correct: its roadmap bullet goes
 stale, and the Planner prunes it on its next fire.
 
 **6. Finish the routine's issue.** Comment a summary: the `sha`, each stage's
-exit, each test target's `results` line that is not `ok`, and the issue numbers
-filed and closed. Then `PATCH` the issue to `done`.
+exit, each test target's `results` line that is not `ok`, the issue numbers
+filed and closed, and one timings line: `build_seconds`, `run_seconds`, and
+the five slowest `compile_units`. Then `PATCH` the issue to `done`.
 
 ## What not to do
 
