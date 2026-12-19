@@ -1575,6 +1575,7 @@ def sweep(api: Api, project: Path) -> None:
     def live_repair() -> str | None:
         if not repair:
             live = [i for i in api.issues(q="main%20is%20red") if is_main_repair(i) and i["status"] in OPEN]
+            live += planned_main_repairs(api)
             repair.append(max(live, key=lambda i: i["createdAt"])["identifier"] if live else None)
         return repair[0]
     for parent, children, git_st in sorted(loaded if judged_stages else [], key=lambda t: t[0]["createdAt"]):
@@ -2471,6 +2472,30 @@ def existing_main_repair(issues: list[dict], short: str) -> dict | None:
     return None
 
 
+MAIN_REPAIR_LINE = re.compile(r"(?m)^Main-repair:")
+
+
+def planned_main_repairs(api: Api) -> list[dict]:
+    """Open main-repairs filed as work rather than by this sweep, newest last.
+
+    The Planner files a red `main` reported as an issue as an ordinary task whose
+    body carries a `Main-repair:` line, under a `§N` title this sweep's `ci-fix:`
+    pattern does not match. Read by title alone, such a repair was invisible:
+    two minutes after the Planner filed one, the escalations it would fix filed a
+    second `ci-fix:` for the same break, and the two repairs raced to the same
+    files until the loser conflicted. Search reaches bodies and comments, so each
+    hit's own body is read to confirm the line; a stage copies its parent's line
+    and is not a repair of its own.
+    """
+    found = []
+    for issue in api.issues(q="Main-repair%3A", status=",".join(sorted(OPEN))):
+        if is_main_repair(issue) or stage_of(issue) or issue.get("status") not in OPEN:
+            continue
+        if MAIN_REPAIR_LINE.search(api.get(f"/issues/{issue['id']}").get("description") or ""):
+            found.append(issue)
+    return sorted(found, key=lambda i: i["createdAt"])
+
+
 TASK_HEAD = re.compile(r"^task/([A-Z][A-Z0-9]*-\d+)$")
 
 
@@ -2552,6 +2577,9 @@ def file_main_repair(api: Api, agents: dict, project: Path) -> None:
         return
     short = main_sha[:9]
     if existing_main_repair(api.issues(q="main%20is%20red"), short):
+        return
+    # A planned repair carries no sha, so a blocked one is not known to cover this break.
+    if any(i["status"] != "blocked" for i in planned_main_repairs(api)):
         return
     title = f"ci-fix: {short} — main is red ({len(due)} verifies escalated on it)"
     labels = {l["name"]: l["id"] for l in api.get("/labels")}
