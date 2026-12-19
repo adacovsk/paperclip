@@ -208,16 +208,33 @@ def missed_wakes(issues: list[dict], live_runs: list[dict], paused: set[str], sk
     return sorted(out, key=lambda i: i["updatedAt"])
 
 
-def open_stage_check(api, open_issues: list[dict]):
+def handed_off() -> frozenset[str]:
+    """Parents the Dispatcher has handed to the Coordinator and not yet seen leave that set.
+
+    The Dispatcher rewrites `handoffs.json` each sweep with the parents whose next
+    step is the Coordinator's, and re-sends a hand-off still standing after a while.
+    An unreadable file names none, which leaves the scan as it was without it.
+    """
+    try:
+        return frozenset(json.loads((STATE_DIR / "handoffs.json").read_text()))
+    except (OSError, ValueError, TypeError):
+        return frozenset()
+
+
+def open_stage_check(api, open_issues: list[dict], handed: frozenset[str] = frozenset()):
     """`waiting_on_stage` for missed_wakes: a stage child listed open answers it; else the children are read.
 
     A failed read counts as waiting: a toggle bought on a guess would wake an agent
-    whose stage may still be running.
+    whose stage may still be running. So does a parent in `handed`: its Worker
+    finished and the next step is the Coordinator's, which the Dispatcher's
+    hand-off owns. Toggling its Worker bought a no-op run every couple of hours
+    for a week, on two parents whose Review had closed, while the step they were
+    owed never came.
     """
     listed = {i.get("parentId") for i in open_issues if is_stage(i)}
 
     def waiting(issue: dict) -> bool:
-        if issue["id"] in listed:
+        if issue["id"] in listed or issue["id"] in handed:
             return True
         try:
             children = api.get(f"/issues?parentId={issue['id']}") or []
@@ -951,7 +968,7 @@ def sweep(api, project: Path, open_heads: set[str] | None, roster: list[dict], q
     # By name: the roster is the only place the Architect's id lives.
     parent_owed = frozenset(a["id"] for a in roster if a.get("name") == "Architect")
     stalled = missed_wakes(open_issues, live_runs, paused, me, now, quiet_since,
-                           closed_parent_check(api, open_issues), parent_owed, open_stage_check(api, open_issues))
+                           closed_parent_check(api, open_issues), parent_owed, open_stage_check(api, open_issues, handed_off()))
     routine_firings = api.issues(status=",".join(UNRUN_STATUSES + PARKED_STATUSES), includeRoutineExecutions="true")
     last_fired = routine_last_fired(api.get("/routines") or [])
     refire, superseded = missed_routines(routine_firings, live_runs, paused, me, now, last_fired)

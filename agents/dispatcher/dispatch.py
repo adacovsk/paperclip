@@ -121,6 +121,11 @@ ISSUE_LINKS_SCAN_INTERVAL = float(os.environ.get("DISPATCHER_ISSUE_LINKS_SCAN_SE
 FACILITATOR_SCAN_INTERVAL = float(os.environ.get("DISPATCHER_FACILITATOR_SCAN_SECONDS", 1800))
 #: A refill wake the Coordinator just answered needs no repeat inside this window.
 REFILL_INTERVAL = float(os.environ.get("DISPATCHER_REFILL_SECONDS", 300))
+#: A hand-off still standing this long is sent to the Coordinator again. A hand-off
+#: is a wake, and a fire that runs out of budget or misreads it drops it: sent once
+#: and then remembered as sent, it never came back. Two reviewed parents sat a week
+#: that way while the missed-wake scan woke their Worker, who had nothing to do.
+HANDOFF_RESEND = float(os.environ.get("DISPATCHER_HANDOFF_RESEND_SECONDS", 6 * 3600))
 #: How long a task may sit `todo` with no assignee before it is parked in
 #: `backlog`. Every re-dispatch passes through exactly that state (`todo` +
 #: null, then the assignee) within one sweep, so the grace is what keeps a
@@ -131,9 +136,12 @@ STAGE_KEYS = {"review": "review", "verify": "verify", "ci-fix": "verify", "rebas
 STAGE_PREFIXES = {"Review:": "review", "Verify:": "verify", "ci-fix:": "verify", "Rebase ": "rebase"}
 OPEN = {"backlog", "todo", "in_progress", "in_review", "blocked"}
 CLOSED = {"done", "cancelled"}
-DATA_PATH = re.compile(r"^assets/(data|locales)/")
 #: Paths cargo builds or tests: Rust, its manifests, and the data unit tests load.
-CARGO_PATH = re.compile(r"(\.rs$|(^|/)Cargo\.(toml|lock)$|^assets/(data|locales)/)")
+#: The data roots follow the project's layout: content packs, the engine tables
+#: every pack reads, and locales. A root missing here routes a data change past
+#: cargo as "nothing cargo reads"; when the data moved into packs, every pack edit
+#: went that way, and its unit tests never ran before it landed.
+CARGO_PATH = re.compile(r"(\.rs$|(^|/)Cargo\.(toml|lock)$|^assets/(packs|engine|locales)/)")
 #: Most tasks carry their pipeline label in the body, not as an issue label.
 LABEL_LINE = re.compile(r"(?im)^\W*label\W*:\W*(needs-build|data-only)\b")
 #: Anywhere in the body, not only at a line start: a task body often carries it
@@ -832,6 +840,18 @@ def iso_ts(stamp: str) -> float:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
+def handoff_due(record: object, sig: str, now: float) -> bool:
+    """Whether a hand-off with signature `sig` is sent this sweep, given its `handoffs.json` record.
+
+    New, or changed since it was last sent: send it. Unchanged: send it again only
+    once `HANDOFF_RESEND` has passed, so a dropped hand-off is retried without
+    waking the Coordinator every sweep about the same parent.
+    """
+    if not isinstance(record, dict) or record.get("sig") != sig:
+        return True
+    return now - float(record.get("at", 0)) >= HANDOFF_RESEND
+
+
 def handoff_signature(parent: dict, children: list[dict], git: GitState) -> str:
     newest = max((c["updatedAt"] for c in children), default="")
     return f"{parent['status']}|{git.head}|{git.dirty}|{newest}"
@@ -1474,7 +1494,7 @@ def sweep(api: Api, project: Path) -> None:
     handed = load_state("handoffs.json")
     reworks = load_state("reworks.json")
     handoff: list[dict] = []
-    seen: dict[str, str] = {}
+    seen: dict[str, dict] = {}
 
     def take_capacity() -> bool:
         nonlocal capacity
@@ -1512,9 +1532,12 @@ def sweep(api: Api, project: Path) -> None:
         return agents["Dispatcher"], parent
 
     def hand_off(issue: dict, sig: str, reason: str) -> None:
-        seen[issue["id"]] = sig
-        if handed.get(issue["id"]) != sig:
+        record = handed.get(issue["id"])
+        now = time.time()
+        if handoff_due(record, sig, now):
             handoff.append({"identifier": issue["identifier"], "reason": reason})
+            record = {"sig": sig, "at": now}
+        seen[issue["id"]] = record
 
     # Held verifies first: they waited longest for a build slot.
     held_verifies: list[dict] = []
