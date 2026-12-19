@@ -21,10 +21,11 @@ Where two diffs meet, in the order checked:
   same file    both changed one file. New tests beside the code, a changed
                signature, a newly required resource: the commonest way a clean
                textual merge hides a red composition.
-  same data    both changed one dataset: a directory under assets/data, or a
-               top-level data file. Whole-dataset invariants (a ceiling over every
-               monster, one placement per environment) are where two individually
-               green data changes add up red.
+  same data    both changed one dataset: a dataset directory, or a top-level
+               data file, whichever pack holds it (see `dataset`). Whole-dataset
+               invariants (a ceiling over every monster, one placement per
+               environment) are where two individually green data changes add up
+               red, and they range over every enabled pack at once.
   data reader  one side changed data and the other changed the Rust that loads it.
   symbol       a Rust item one side defines or edits (fn, type, field, variant, a
                trait it implements, or the item a hunk sits in), or a data key one
@@ -56,7 +57,10 @@ BUILD_WIDE = re.compile(
     r"^(Cargo\.toml|Cargo\.lock|build\.rs|rust-toolchain(\.toml)?|clippy\.toml|\.cargo/.*|"
     r"pixi\.toml|pixi\.lock)$"
 )
-DATA = "assets/data/"
+#: Data the crate loads: each content pack's tree and the engine tables. Every pack
+#: lays its data out the same way, `<root>/data/<lang>/<dataset>/...`, so group 1,
+#: the path below the root, names a dataset whichever pack holds it.
+DATA = re.compile(r"^assets/(packs/[^/]+|engine)/(data/.+)$")
 #: A snake_case name in more Rust files than this localizes nothing: `name`,
 #: `level`, `new`. CamelCase type names are always distinctive.
 COMMON_FILES = 30
@@ -137,13 +141,25 @@ def code_paths(paths: list[str], new: str) -> list[str]:
     return [p for p in rest if not p.startswith("scripts/") or p in named]
 
 
+def is_data(path: str) -> bool:
+    return DATA.match(path) is not None
+
+
+def data_parts(path: str) -> tuple[str, tuple[str, ...]]:
+    """(`packs` or `engine`, the path's parts below its root: `data`, `<lang>`, ...)."""
+    m = DATA.match(path)
+    if m is None:
+        raise ValueError(path)
+    return ("engine" if m.group(1) == "engine" else "packs"), PurePosixPath(m.group(2)).parts
+
+
 def changed(a: str, b: str) -> list[str]:
     return [p for p in git("diff", "--name-only", a, b).splitlines() if p]
 
 
 def changed_lines(a: str, b: str, paths: list[str]) -> tuple[list[str], list[str]]:
     """(changed code lines, enclosing-item hunk headers) of the Rust and data files in `paths`."""
-    wanted = [p for p in paths if p.endswith(".rs") or (p.startswith(DATA) and p.endswith(".json"))]
+    wanted = [p for p in paths if p.endswith(".rs") or (is_data(p) and p.endswith(".json"))]
     if not wanted:
         return [], []
     lines, headers = [], []
@@ -197,26 +213,34 @@ def distinctive(names: set[str], new: str) -> set[str]:
 
 
 def readers(data_paths: list[str], new: str) -> dict[str, set[str] | None]:
-    """{data path: Rust files naming it or its nearest named ancestor directory, or None if none does}."""
+    """{data path: Rust files naming its file, else its dataset, or None if none does}.
+
+    Loading goes through the pack manifest, so Rust names data by what it is, not
+    where it sits: a top-level or engine file by its file name
+    (`engine_data("sizes.json")`), a dataset directory by its quoted name
+    (`MONSTER_DATASET = "monsters"`). The quotes keep a dataset called `spells` from
+    matching every comment that mentions spells.
+    """
     chains = {}
     for d in data_paths:
-        rel = PurePosixPath(d).relative_to("assets")
-        parts = rel.parent.parts
-        # The file itself, then data/en/monsters/core, data/en/monsters (never bare data/en).
-        chains[d] = [str(rel)] + ["/".join(parts[:cut]) for cut in range(len(parts), 2, -1)]
+        _, parts = data_parts(d)
+        chains[d] = [parts[-1]] + ([f'"{parts[2]}"'] if len(parts) > 3 else [])
     hits = grep_hits(sorted({n for chain in chains.values() for n in chain}), new)
     return {d: next((hits[n] for n in chain if n in hits), None) for d, chain in chains.items()}
 
 
 def dataset(path: str) -> str:
-    """The unit a whole-dataset invariant ranges over: a data directory, or a top-level data file alone.
+    """The unit a whole-dataset invariant ranges over: a dataset directory, or a top-level data file alone.
 
-    `assets/data/en/monsters/core/` is one dataset split over files, so two
-    branches adding to different files there can still add up red. The files
-    directly under `assets/data/en/` are unrelated datasets that share a folder.
+    Keyed by the path below its pack, so the same dataset in two packs is one:
+    `packs/core/data/en/monsters/` and another pack's `data/en/monsters/` load
+    into one monster set, and an invariant over every monster ranges over both.
+    A dataset is the directory directly under the language, whatever nests
+    below it. The files directly under `data/<lang>/` are unrelated datasets
+    that share a folder, and the engine's tables are never a pack's dataset.
     """
-    parent = PurePosixPath(path).parent
-    return f"{parent}/" if len(parent.parts) > 3 else path
+    root, parts = data_parts(path)
+    return f"{root}:{'/'.join(parts[:3])}/" if len(parts) > 3 else f"{root}:{'/'.join(parts)}"
 
 
 def near(path: str, reader: str) -> bool:
@@ -249,19 +273,19 @@ def decide(old: str, new: str) -> tuple[int, str]:
     if shared:
         return 0, f"same file: {shared[0]}"
 
-    main_data = {dataset(p) for p in main_paths if p.startswith(DATA)}
-    task_data = {dataset(p) for p in task_paths if p.startswith(DATA)}
+    main_data = {dataset(p) for p in main_paths if is_data(p)}
+    task_data = {dataset(p) for p in task_paths if is_data(p)}
     if main_data & task_data:
         return 0, f"same data: both changed {sorted(main_data & task_data)[0]}"
 
-    loaders = readers(sorted({p for p in main_paths + task_paths if p.startswith(DATA)}), new)
+    loaders = readers(sorted({p for p in main_paths + task_paths if is_data(p)}), new)
     for data_side, code_side, who in ((task_paths, main_paths, "main"), (main_paths, task_paths, "the branch")):
         code = [p for p in code_side if p.endswith(".rs")]
-        for d in sorted({p for p in data_side if p.startswith(DATA)}):
+        for d in sorted({p for p in data_side if is_data(p)}):
             found = loaders[d]
             if found is None:
                 if code:
-                    return 0, f"data reader: no Rust names {d}'s directory, and {who} changed Rust"
+                    return 0, f"data reader: no Rust names {d}'s file or dataset, and {who} changed Rust"
                 continue
             hit = next((c for c in code for r in found if near(c, r)), None)
             if hit:
