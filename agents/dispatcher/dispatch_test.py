@@ -1630,6 +1630,66 @@ class MainRepairDedupe(unittest.TestCase):
         self.assertIsNone(dispatch.existing_main_repair([other], "aaaaaaaaa"))
 
 
+class PlannedMainRepair(unittest.TestCase):
+    """A repair the Planner filed as work counts as the live repair, like a `ci-fix:` one."""
+
+    class Api:
+        dry_run = False
+
+        def __init__(self, hits, bodies, repairs=()):
+            self.hits, self.bodies, self.repairs, self.writes = hits, bodies, list(repairs), []
+
+        def issues(self, **query):
+            return self.hits if query.get("q") == "Main-repair%3A" else self.repairs
+
+        def get(self, path):
+            if path == "/labels":
+                return []
+            return {"description": self.bodies[path.rsplit("/", 1)[1]]}
+
+        def write(self, method, path, body, label):
+            self.writes.append((method, path, body.get("title")))
+            return {}  # nothing created: the sweep stops after the filing it is tested on
+
+    def task(self, ident, status="todo", title=None, created="2"):
+        return {"id": ident, "identifier": ident, "status": status, "createdAt": created,
+                "title": title or f"Main-repair: fix {ident}"}
+
+    def test_a_task_whose_body_carries_the_line_is_a_planned_repair(self):
+        api = self.Api([self.task("A")], {"A": "worktree: x\n\nMain-repair: yes\n\nWhat: fix it."})
+        self.assertEqual([i["identifier"] for i in dispatch.planned_main_repairs(api)], ["A"])
+
+    def test_a_mention_in_prose_or_a_comment_is_not(self):
+        api = self.Api([self.task("A")], {"A": "Follow the Main-repair: line convention."})
+        self.assertEqual(dispatch.planned_main_repairs(api), [])
+
+    def test_a_stage_copying_its_parents_line_is_not_a_repair_of_its_own(self):
+        api = self.Api([self.task("V", title="Verify: A fix it")], {"V": "Main-repair: yes"})
+        self.assertEqual(dispatch.planned_main_repairs(api), [])
+
+    def test_a_ci_fix_task_is_left_to_the_title_dedupe(self):
+        api = self.Api([self.task("R", title="ci-fix: aaaaaaaaa — main is red (2 verifies escalated on it)")],
+                       {"R": "Main-repair: origin/main aaaaaaaaa is red"})
+        self.assertEqual(dispatch.planned_main_repairs(api), [])
+
+    def file(self, api):
+        due = [dispatch.BaseRed(task=t, sha="aaaaaaaaaaaa", escalated="0", errors=("x",)) for t in ("AA-1", "AA-2")]
+        with mock.patch.object(dispatch, "git", return_value="aaaaaaaaaaaa\n"), \
+                mock.patch.object(dispatch, "base_red_markers", return_value=due), \
+                mock.patch.object(dispatch, "main_repair_due", return_value=due):
+            dispatch.file_main_repair(api, {"Architect": "arch"}, Path("."))
+
+    def test_an_open_planned_repair_stops_a_second_filing(self):
+        api = self.Api([self.task("A")], {"A": "Main-repair: yes"})
+        self.file(api)
+        self.assertEqual(api.writes, [])
+
+    def test_a_blocked_planned_repair_does_not_silence_a_new_break(self):
+        api = self.Api([self.task("A", status="blocked")], {"A": "Main-repair: yes"})
+        self.file(api)
+        self.assertEqual([(m, p) for m, p, _ in api.writes], [("POST", "/issues")])
+
+
 class DispatcherLaunch(unittest.TestCase):
     """A Verify the Dispatcher launches stays off the Architect until a model is needed."""
 
