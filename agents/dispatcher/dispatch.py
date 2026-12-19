@@ -16,6 +16,8 @@ whole instruction set. This script runs those rows directly:
   stage blocked on a merge conflict       -> Rebase subtask, Worker slots allowing
   open PR, branch conflicts with main     -> Verify subtask, launched like any other:
                                              resolve mode in the cloud lane
+  Verify cancelled by hand (a ruling),    -> its ready PR back to draft; Worker woken
+    PR open or not                             for rework, or a Review once it committed
   held Verify, capacity free              -> dispatch it
   Verify whose landed head the PR carries -> close it (or the PR merged)
   Verify the cloud lane found superseded  -> close it and its parent
@@ -565,6 +567,13 @@ def next_stage(parent: dict, children: list[dict], git: GitState, pr_head: str |
         conflicted = pr_conflict(parent, stages, git)
         if conflicted:
             return conflicted
+        # A ruling outranks the open PR: a Verify is cancelled to send work back
+        # mostly after its PR was read, which is once it is ready. Skipped here,
+        # the rework would never reach a Review, and the ready PR would keep
+        # offering the ruled-against head, green verify and all, for a merge.
+        ruling = ruling_verify(stages)
+        if ruling:
+            return after_cancelled_verify(*ruling, git)
         # Landed work waits on a human merge; the merge sweep owns it, whatever
         # stage ran last (a re-review after the verify is a normal history).
         return Decision("skip", "PR open")
@@ -1567,6 +1576,8 @@ def sweep(api: Api, project: Path) -> None:
                 if hold and still_parked(api, blocked) and not being_read(blocked, api.get("/live-runs") or []) \
                         and not (parked[0] == "verify" and build_pending(parent["identifier"], blocked)):
                     hold_escalation(api, agents, blocked, hold)
+            if decision.kind in ("review", "rework") and branch in pr_heads:
+                withdraw_ready_pr(api, project, prs, branch)
             if decision.kind in ("review", "rework"):
                 # A clean rebase after a ruling is answered by the ruling's
                 # decision, not by a reverify, and nothing else closes it.
@@ -2253,6 +2264,31 @@ def local_landable(parent: str) -> bool:
         ).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def withdraw_ready_pr(api: Api, project: Path, prs: list[dict], branch: str) -> None:
+    """Turn a ruled-against task's ready PR back into a draft.
+
+    Its head still carries the green `pipeline/verify` of the work the ruling
+    sent back, so left ready it is mergeable as is. The next green verify marks
+    it ready again. Only the task's own PR: a train PR carries other tasks too,
+    so it is named for the operator rather than withdrawn.
+    """
+    own = [pr for pr in ready_prs(prs) if pr["headRefName"] == branch]
+    if not own:
+        print(f"draft   {branch}: its ready PR is a train PR; left ready for the operator", flush=True)
+        return
+    number = own[0]["number"]
+    if api.dry_run:
+        print(f"DRY draft   {branch}: PR #{number} back to draft (a ruling sent it back)", flush=True)
+        return
+    try:
+        subprocess.run(["gh", "pr", "ready", str(number), "--undo"], cwd=project, check=True,
+                       capture_output=True, text=True, timeout=60)
+        print(f"draft   {branch}: PR #{number} back to draft (a ruling sent it back)", flush=True)
+    except subprocess.SubprocessError as exc:
+        # The decision stands without it; the next sweep finds the PR still ready and tries again.
+        print(f"draft   {branch}: PR #{number} still ready: {subprocess_words(exc)}", flush=True)
 
 
 def start_publish(api: Api, parent: dict) -> None:
