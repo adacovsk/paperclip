@@ -286,6 +286,17 @@ class RulingThenRebases(unittest.TestCase):
         git = self.git("2026-10-15T00:00:00Z", chain_steps=1)
         self.assertEqual(decide(parent(description="Chain: 2 steps"), stages, git).kind, "handoff")
 
+    def test_a_ruling_on_a_ready_pr_still_sends_the_work_back(self):
+        stages = [self.review, self.verify]
+        before, after = self.git("2026-10-11T06:00:00Z"), self.git("2026-10-15T00:00:00Z")
+        self.assertEqual(decide(parent(), stages, before, pr_head="b" * 40).kind, "rework")
+        self.assertEqual(decide(parent(), stages, after, pr_head="b" * 40).kind, "review")
+
+    def test_an_open_pr_with_no_ruling_is_still_left_alone(self):
+        done = stamped("Verify: T-1", "done", "2026-10-11T00:00:00Z", key="verify")
+        self.assertEqual(decide(parent(), [self.review, done], self.git("2026-10-15T00:00:00Z"),
+                                pr_head="b" * 40).reason, "PR open")
+
     def test_a_later_verify_or_review_ends_the_ruling(self):
         rebases = self.rebases("done")
         git = self.git("2026-10-16T00:00:00Z")
@@ -2101,6 +2112,25 @@ class VerifyQueue(unittest.TestCase):
     def test_only_verify_stages_are_queued(self):
         review = {**self.v("1", "todo", "disp"), "title": "Review: X-1 thing"}
         self.assertEqual(self.queued([review]), [])
+
+
+
+class WithdrawReadyPr(unittest.TestCase):
+    """A ruling turns the task's own ready PR back into a draft, never a train PR."""
+    api = type("Api", (), {"dry_run": False})()
+
+    def run_it(self, prs):
+        with mock.patch.object(dispatch.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            dispatch.withdraw_ready_pr(self.api, Path("/p"), prs, "task/T-1")
+        return run
+
+    def test_the_tasks_own_ready_pr_goes_back_to_draft(self):
+        run = self.run_it([{"number": 7, "headRefName": "task/T-1", "isDraft": False}])
+        self.assertEqual(run.call_args.args[0], ["gh", "pr", "ready", "7", "--undo"])
+
+    def test_a_train_pr_is_left_ready(self):
+        run = self.run_it([{"number": 8, "headRefName": "train/1/T-1", "isDraft": False}])
+        run.assert_not_called()
 
 
 if __name__ == "__main__":
