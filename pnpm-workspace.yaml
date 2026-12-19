@@ -49,3 +49,4 @@ overrides:
   "source-map-js@<1.2.2": "^1.2.2"
   "postcss-selector-parser@<7.1.6": "^7.1.6"
   "katex@>=0.11.0 <0.18.2": "^0.18.2"
+  "semver@>=7.0.0 <7.8.6": "^7.8.6"
