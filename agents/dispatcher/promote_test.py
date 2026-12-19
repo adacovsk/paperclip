@@ -133,6 +133,40 @@ class Judge(unittest.TestCase):
         self.assertEqual((v.action, v.hold_kind), ("hold", "opens its PR"))
         self.assertIn(v.blocker, {"AA-2", "AA-3"})
 
+    def test_an_ancestor_is_never_the_contention_blocker(self):
+        # The server refuses a hold on a task's own ancestor; the next writer is chosen.
+        board = self.board(in_flight={"src/systems/foo.rs": {"AA-2", "AA-3", "AA-4"}})
+        v = judge(task(), BODY, board, CLEAN, {}, ancestors=frozenset({"AA-2"}))
+        self.assertEqual(v.action, "hold")
+        self.assertIn(v.blocker, {"AA-3", "AA-4"})
+
+    def test_contention_only_from_an_ancestor_promotes(self):
+        board = self.board(in_flight={"src/systems/foo.rs": {"AA-2", "AA-3"}})
+        v = judge(task(), BODY, board, CLEAN, {}, ancestors=frozenset({"AA-2", "AA-3"}))
+        self.assertEqual(v.action, "promote")
+
+    def test_an_ancestor_under_the_threshold_no_longer_counts(self):
+        board = self.board(in_flight={"src/systems/foo.rs": {"AA-2", "AA-3"}})
+        self.assertEqual(judge(task(), BODY, board, CLEAN, {}, ancestors=frozenset({"AA-2"})).action, "promote")
+
+    def test_an_ancestor_removing_the_same_key_is_not_a_blocker(self):
+        body = BODY + "Removes: `a_key`.\n"
+        board = self.board(live_keys={"a_key": {"AA-7"}})
+        v = judge(task(), body, board, CLEAN, {"a_key": True}, ancestors=frozenset({"AA-7"}))
+        self.assertEqual(v.action, "promote")
+
+    def test_an_ancestor_batch_in_flight_is_not_the_sibling_blocker(self):
+        v = judge(task(), BODY, self.board(), (1, "AA-9\tin_progress\tnames §4.983\tx\n"), {},
+                  ancestors=frozenset({"AA-9"}))
+        self.assertEqual(v.action, "promote")
+
+    def test_a_split_does_not_wait_on_its_ancestor(self):
+        title = "§4.1007 — Split src/resources/campaign_data.rs into a module"
+        body = "**Where**: `src/resources/campaign_data.rs`.\n"
+        unlanded = {"src/resources/campaign_data.rs": ["AA-4", "AA-5", "AA-6"]}
+        v = judge(task(title), body, self.board(unlanded=unlanded), CLEAN, {}, ancestors=frozenset({"AA-4"}))
+        self.assertEqual(v.action, "promote")
+
     def test_one_writer_below_the_threshold_does_not_hold(self):
         board = self.board(in_flight={"src/systems/foo.rs": {"AA-2"}})
         self.assertEqual(judge(task(), BODY, board, CLEAN, {}).action, "promote")

@@ -153,8 +153,17 @@ def judgment_reasons(issue: dict, body: str, roadmap: str, closed: set[str] = fr
 
 
 def judge(issue: dict, body: str, board: Board, claims: tuple[int, str],
-          keys_on_main: dict[str, bool], closed: set[str] = frozenset()) -> Verdict:
-    """Decide one backlog candidate. `claims` is section-claims.py's (exit, output)."""
+          keys_on_main: dict[str, bool], closed: set[str] = frozenset(),
+          ancestors: frozenset[str] = frozenset()) -> Verdict:
+    """Decide one backlog candidate. `claims` is section-claims.py's (exit, output).
+
+    `ancestors` are the identifiers of the candidate's parent chain. None of them
+    is ever chosen as a blocker: the server refuses a hold on a task's own
+    ancestor, which cannot land until the task finishes, so the hold failed every
+    sweep and the candidate never moved on this path. An ancestor is skipped and
+    the next writer is chosen, or the candidate is promoted when none is left,
+    which is the Coordinator's rule for the same case.
+    """
     code, out = claims
     if code == 1:
         # Only a same-title claim by work already in flight or done is a duplicate a
@@ -169,7 +178,8 @@ def judge(issue: dict, body: str, board: Board, claims: tuple[int, str],
             return Verdict("judgment", "another backlog task has the same title")
         # Sibling batches of one front: one in flight at a time, the next once it
         # opens its PR -- the hold the Coordinator writes for a same-shaped batch.
-        live = [r for r in rows if r[1] in ("todo", "in_progress") or r[0] in board.writing]
+        live = [r for r in rows
+                if (r[1] in ("todo", "in_progress") or r[0] in board.writing) and r[0] not in ancestors]
         if live:
             return Verdict("hold", f"{live[0][0]} is the batch of this section in flight; one at a time",
                            live[0][0], "opens its PR")
@@ -181,7 +191,7 @@ def judge(issue: dict, body: str, board: Board, claims: tuple[int, str],
         return Verdict("cancel", "superseded — every key it removes is already gone from main's allowlists: "
                        + ", ".join(f"`{k}`" for k in keys))
     for k in keys:
-        others = sorted(board.live_keys.get(k, set()) - {issue["identifier"]})
+        others = sorted(board.live_keys.get(k, set()) - {issue["identifier"]} - ancestors)
         if others:
             return Verdict("hold", f"`{k}` is also removed by {others[0]}", others[0], "merges")
 
@@ -191,7 +201,8 @@ def judge(issue: dict, body: str, board: Board, claims: tuple[int, str],
 
     m = _SPLIT.search(issue["title"])
     if m:
-        open_branches = [i for i in writers(m.group(1), board.unlanded) if i != issue["identifier"]]
+        open_branches = [i for i in writers(m.group(1), board.unlanded)
+                         if i != issue["identifier"] and i not in ancestors]
         if len(open_branches) > SPLIT_MAX_UNLANDED:
             return Verdict(
                 "hold",
@@ -203,7 +214,7 @@ def judge(issue: dict, body: str, board: Board, claims: tuple[int, str],
     for token in candidate_paths(body):
         if too_broad(token):
             continue
-        live = [i for i in writers(token, board.in_flight) if i != issue["identifier"]]
+        live = [i for i in writers(token, board.in_flight) if i != issue["identifier"] and i not in ancestors]
         if len(live) >= board.writer_threshold:
             return Verdict("hold", f"`{token}` has {len(live)} live writers", live[0], "opens its PR")
     return Verdict("promote", "checks clean")
@@ -340,11 +351,14 @@ def promote(api, agents: dict, project: Path, pr_heads: dict[str, str]) -> tuple
         with skip_item(f"promote {issue['identifier']}"):
             if promoted >= budget:
                 break
-            body = api.get(f"/issues/{issue['id']}").get("description") or ""
+            full = api.get(f"/issues/{issue['id']}")
+            body = full.get("description") or ""
+            ancestors = frozenset(a["identifier"] for a in full.get("ancestors") or [] if a.get("identifier"))
             keys = removes_keys(body)
             refs = {t for t in _TASK_REF.findall(body) if t != issue["identifier"]}
             closed = {t for t in refs if task_status(api, t, statuses) in ("done", "cancelled")}
-            v = judge(issue, body, board, run_claims(issue, body), keys_still_on_main(project, keys), closed)
+            v = judge(issue, body, board, run_claims(issue, body), keys_still_on_main(project, keys), closed,
+                      ancestors)
             ident = issue["identifier"]
             if v.action == "judgment":
                 judged += 1
