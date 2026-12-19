@@ -23,7 +23,7 @@ The Worker's actual diff is what matters, and it can reach files the bullet neve
 at step 3 from `git diff --name-only origin/main...HEAD` uses the only evidence that describes
 the change.
 
-## Why only `assets/data/**` and `assets/locales/**`
+## Why only `assets/packs/**`, `assets/engine/**` and `assets/locales/**`
 
 These are the trees Rust deserialises at test time. `scripts/**`, `docs/**` and
 `.github/workflows/**` are not loaded by the crate, so a change confined to them still lands

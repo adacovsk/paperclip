@@ -1,6 +1,6 @@
 # Why a content file is never split to clear contention
 
-**Justifies:** Planner step 8, *Never a content file under `assets/data/`*; Coordinator step 5, the
+**Justifies:** Planner step 8, *Never a content file under `assets/packs/`*; Coordinator step 5, the
 content-file exception to *A file contended three times is a defect in the file*.
 
 A content file is grouped by what it holds: spells by rank, records by pack and dataset. That grouping

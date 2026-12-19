@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -81,6 +82,28 @@ class MissedWakes(unittest.TestCase):
                                                  {"title": "§4 child", "status": "todo"}]), [])({"id": "P2"}))
         self.assertTrue(m.open_stage_check(Api([{"title": "Verify: P x", "status": "blocked"}]), [])({"id": "P2"}))
         self.assertTrue(m.open_stage_check(Api(None), [])({"id": "P2"}))
+
+    def test_a_parent_handed_to_the_coordinator_is_not_its_workers_to_rerun(self):
+        # Its Review closed and the next step is the Coordinator's: toggling the
+        # Worker buys a run with nothing to do.
+        api_reads = []
+
+        class Api:
+            def get(self, path):
+                api_reads.append(path)
+                return [{"title": "Review: P x", "status": "done"}]
+        check = m.open_stage_check(Api(), [], frozenset({"P2"}))
+        self.assertTrue(check({"id": "P2"}))
+        self.assertEqual(api_reads, [])
+        self.assertFalse(m.open_stage_check(Api(), [], frozenset({"P2"}))({"id": "P3"}))
+
+    def test_handed_off_reads_the_dispatchers_record_and_names_none_when_unreadable(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "STATE_DIR", Path(d)):
+            self.assertEqual(m.handed_off(), frozenset())
+            (Path(d) / "handoffs.json").write_text(json.dumps({"P1": {"sig": "s", "at": 1}}))
+            self.assertEqual(m.handed_off(), frozenset({"P1"}))
+            (Path(d) / "handoffs.json").write_text("{not json")
+            self.assertEqual(m.handed_off(), frozenset())
 
     def test_an_in_progress_task_its_agent_took_is_owed_a_run(self):
         self.assertEqual(stalled([task("A", title="§4.1 Author a thing", status="in_progress")]), ["A"])

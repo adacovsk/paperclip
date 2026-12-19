@@ -76,8 +76,23 @@ class ReviewerStage(unittest.TestCase):
         self.assertEqual(decide(parent(), [self.review], CLEAN).kind, "verify")
 
     def test_data_only_touching_loaded_data_gets_a_verify(self):
-        git = GitState(exists=True, ahead=1, changed=("assets/data/en/feats.json",))
+        git = GitState(exists=True, ahead=1, changed=("assets/packs/core/data/en/feats.json",))
         self.assertEqual(decide(parent(("data-only",)), [self.review], git).kind, "verify")
+
+    def test_every_data_root_the_crate_loads_needs_cargo(self):
+        # Content packs, the engine tables and locales are all deserialised by
+        # unit tests; a root left out sends its edits past cargo.
+        for path in ("assets/packs/extra/data/en/spells/level_01.spells.json",
+                     "assets/engine/data/en/sizes.json", "assets/locales/en/ui.ftl"):
+            with self.subTest(path=path):
+                self.assertTrue(dispatch.CARGO_PATH.search(path))
+                git = GitState(exists=True, ahead=1, changed=(path,))
+                self.assertEqual(decide(parent(()), [self.review], git).kind, "verify")
+
+    def test_paths_the_crate_never_loads_need_no_cargo(self):
+        for path in ("scripts/check_x.py", "docs/x.md", "assets/sprites/x.png", "assets/data/en/old.json"):
+            with self.subTest(path=path):
+                self.assertFalse(dispatch.CARGO_PATH.search(path))
 
     def test_data_only_without_data_path_is_handed_off(self):
         git = GitState(exists=True, ahead=1, changed=("docs/x.md",))
@@ -1994,6 +2009,21 @@ class SweepSurvivesFailedReads(unittest.TestCase):
         # An empty set would read every branch as PR-less, and a live PR's branch as deletable.
         self.sweep(self.GH_DOWN)
         self.assertIsNone(self.steps["facilitator_checks"].call_args.args[3])
+
+    def test_a_new_or_changed_hand_off_is_sent(self):
+        now = 1_000_000.0
+        self.assertTrue(dispatch.handoff_due(None, "sig", now))
+        self.assertTrue(dispatch.handoff_due({"sig": "old", "at": now}, "sig", now))
+
+    def test_a_standing_hand_off_waits_then_is_sent_again(self):
+        now = 1_000_000.0
+        sent = {"sig": "sig", "at": now - 60}
+        self.assertFalse(dispatch.handoff_due(sent, "sig", now))
+        stale = {"sig": "sig", "at": now - dispatch.HANDOFF_RESEND}
+        self.assertTrue(dispatch.handoff_due(stale, "sig", now))
+
+    def test_a_record_without_a_send_time_is_sent(self):
+        self.assertTrue(dispatch.handoff_due("sig", "sig", 1_000_000.0))
 
     def test_the_hand_off_record_survives_a_sweep_that_judged_no_parent(self):
         (self.state / "handoffs.json").write_text(json.dumps({"p1": "sig"}))
