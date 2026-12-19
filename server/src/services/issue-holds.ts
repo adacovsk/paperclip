@@ -11,6 +11,7 @@ import {
   type IssueHoldKind,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { isStageChild } from "./subtask-wake-target.js";
 
 /**
  * Marks a row whose hold the migration could not read in SQL. `backfillHolds`
@@ -53,20 +54,29 @@ const MAX_ANCESTOR_DEPTH = 64;
 
 export function issueHoldService(db: Db) {
   /**
-   * The task and every task above it. A hold on any of them never releases: a
-   * parent cannot land until its child finishes, and a held child does not.
+   * The task and every task above it that cannot land until it finishes. A hold
+   * on any of them never releases, since the held task does not finish.
+   *
+   * Only a pipeline stage holds its parent back: the parent's next stage and its
+   * merge wait on the stage. A follow-up filed as a child is its own task, and
+   * its parent lands without it, so the walk stops at the first task that is not
+   * a stage. Refusing that parent too left a follow-up that needs its parent's
+   * code with no hold kind that releases on the merge, parked on a free-text
+   * hold nothing reads.
    */
-  async function selfAndAncestors(issueId: string): Promise<Set<string>> {
+  async function selfAndWaitingAncestors(issueId: string): Promise<Set<string>> {
     const chain = new Set<string>([issueId]);
     let current: string | null = issueId;
     for (let depth = 0; current && depth < MAX_ANCESTOR_DEPTH; depth += 1) {
-      const row: { parentId: string | null } | undefined = await db
-        .select({ parentId: issues.parentId })
+      const row: { parentId: string | null; dedupeKey: string | null; title: string } | undefined = await db
+        .select({ parentId: issues.parentId, dedupeKey: issues.dedupeKey, title: issues.title })
         .from(issues)
         .where(eq(issues.id, current))
         .then((rows) => rows[0]);
-      const parentId: string | null = row?.parentId ?? null;
-      if (!parentId || chain.has(parentId)) break;
+      if (!row) break;
+      const stage = isStageChild({ assigneeAgentId: null, status: "", dedupeKey: row.dedupeKey, title: row.title });
+      const parentId: string | null = row.parentId;
+      if (!stage || !parentId || chain.has(parentId)) break;
       chain.add(parentId);
       current = parentId;
     }
@@ -121,8 +131,9 @@ export function issueHoldService(db: Db) {
 
   /**
    * A hold a caller wrote as a field. A blocker that does not exist, the task
-   * itself, or one of its ancestors is refused here: the writer is still in the
-   * request and can correct it, where any of those holds would never release.
+   * itself, or an ancestor waiting on it (see `selfAndWaitingAncestors`) is
+   * refused here: the writer is still in the request and can correct it, where
+   * any of those holds would never release.
    */
   async function fromInput(issueId: string, input: IssueHoldInput, actor: HoldActor): Promise<IssueHold> {
     const { blockers, missing } = await resolveBlockers(input.blockers);
@@ -132,11 +143,11 @@ export function issueHoldService(db: Db) {
     if (blockers.some((blocker) => blocker.id === issueId)) {
       throw unprocessable("A task cannot be held on itself");
     }
-    const ancestors = await selfAndAncestors(issueId);
+    const ancestors = await selfAndWaitingAncestors(issueId);
     const onAncestor = blockers.filter((blocker) => ancestors.has(blocker.id));
     if (onAncestor.length > 0) {
       throw unprocessable(
-        `A task cannot be held on its own parent or ancestor, which cannot land until it finishes: ${onAncestor
+        `A stage cannot be held on its own parent or ancestor, which cannot land until it finishes: ${onAncestor
           .map((blocker) => blocker.identifier)
           .join(", ")}`,
       );
@@ -161,7 +172,7 @@ export function issueHoldService(db: Db) {
     const parsed = parseHoldLine(body);
     if (!parsed) return null;
     const { blockers, missing } = await resolveBlockers(parsed.blockerIdentifiers);
-    const ancestors = blockers.length > 0 ? await selfAndAncestors(issueId) : new Set<string>();
+    const ancestors = blockers.length > 0 ? await selfAndWaitingAncestors(issueId) : new Set<string>();
     const unreadable = missing.length > 0 || blockers.some((blocker) => ancestors.has(blocker.id));
     if (unreadable) {
       const line = body.trim().split("\n", 1)[0]!.replace(/^\s*Held:\s*/, "");

@@ -97,10 +97,10 @@ describeEmbeddedPostgres("issue holds", () => {
     ).rejects.toMatchObject({ status: 422 });
   });
 
-  it("refuses a hold on the task's own parent or ancestor, and accepts one on a sibling", async () => {
-    const grandparent = await seedIssue();
-    const parent = await seedIssue({ parentId: grandparent.id });
-    const task = await seedIssue({ parentId: parent.id });
+  it("refuses a hold on a stage's own parent or ancestor, and accepts one on a sibling", async () => {
+    const grandparent = await seedIssue({ title: "Review: grandparent", dedupeKey: "review" });
+    const parent = await seedIssue({ parentId: grandparent.id, title: "Verify: parent", dedupeKey: "verify" });
+    const task = await seedIssue({ parentId: parent.id, title: "Review: task", dedupeKey: "review" });
     const sibling = await seedIssue({ parentId: parent.id });
     const unrelated = await seedIssue();
     const hold = (blockers: string[]) => holds.fromInput(task.id, { kind: "until_merge", blockers, note: null }, {});
@@ -116,9 +116,34 @@ describeEmbeddedPostgres("issue holds", () => {
     expect(fromComment).toMatchObject({ kind: "other", blockers: [] });
   });
 
+  it("lets a follow-up wait on its parent's merge, which does not wait on it", async () => {
+    const grandparent = await seedIssue();
+    const parent = await seedIssue({ parentId: grandparent.id });
+    const followUp = await seedIssue({ parentId: parent.id, title: "Mark the attacker after a critical hit" });
+    const hold = (blockers: string[]) =>
+      holds.fromInput(followUp.id, { kind: "until_merge", blockers, note: null }, {});
+
+    expect(await hold([parent.identifier])).toMatchObject({ kind: "until_merge", blockers: [{ id: parent.id }] });
+    expect(await hold([grandparent.id])).toMatchObject({ blockers: [{ id: grandparent.id }] });
+    await expect(hold([followUp.identifier])).rejects.toMatchObject({ status: 422 });
+
+    const fromComment = await holds.fromComment(followUp.id, `Held: until ${parent.identifier} merges`, {});
+    expect(fromComment).toMatchObject({ kind: "until_merge", blockers: [{ id: parent.id }] });
+  });
+
+  it("stops at the first follow-up on the way up: a stage of a follow-up may wait past it", async () => {
+    const root = await seedIssue();
+    const followUp = await seedIssue({ parentId: root.id });
+    const verify = await seedIssue({ parentId: followUp.id, title: "Verify: build it", dedupeKey: "verify" });
+    const hold = (blockers: string[]) => holds.fromInput(verify.id, { kind: "until_merge", blockers, note: null }, {});
+
+    await expect(hold([followUp.identifier])).rejects.toMatchObject({ status: 422 });
+    expect(await hold([root.identifier])).toMatchObject({ blockers: [{ id: root.id }] });
+  });
+
   it("stops the ancestor walk on a parent cycle", async () => {
-    const first = await seedIssue();
-    const second = await seedIssue({ parentId: first.id });
+    const first = await seedIssue({ title: "Review: first", dedupeKey: "review" });
+    const second = await seedIssue({ parentId: first.id, title: "Verify: second", dedupeKey: "verify" });
     await db.update(issues).set({ parentId: second.id }).where(eq(issues.id, first.id));
     const unrelated = await seedIssue();
 
