@@ -31,6 +31,7 @@ Per non-paused agent: `GET /issues?assigneeAgentId={id}&status=todo,in_progress`
 - **`state` is not `success`**: main is red. This is the report's first line, with `ageHours`. Find the task repairing it; one still in `backlog`, or assigned with no run, is the finding, and it goes to the Coordinator by name. A broken boot once waited in `backlog` for two and a half days behind ordinary work, because the only staleness rule that covered it speaks up at 14 days.
 - **`stale` is true**: the check has stopped arriving, whatever its last state was, and `commitsSince` commits are unchecked. Look for the nightly routine's firing in `routinesRefired`; if it is not there and no firing is running, report that the nightly is not being run.
 - **`stale` is null or `error` is set**: the reading failed or could not reach far enough back. Report it as not evaluated, never as green.
+- **`settled` is set**: the commit said `pending` with no nightly run alive to resolve it, so the sweep posted `error` over it. The run died without reporting (killed outright, or its exit trap could not post), and `commitsSince` commits are unchecked. Report it like a stale check: find the nightly routine's firing and whether it is being re-run. A `pending` that is `stale` but not `settled` has a live pid behind it past any normal run length: the run is hung, and that is the finding.
 
 ### 2. Blocked tasks
 

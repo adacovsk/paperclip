@@ -13,7 +13,8 @@ Three more are readings the nightly run could not take for itself. A routine's o
 firing is hidden from the default issue list, so a firing whose wake died was never
 re-fired by anyone (`missed_routines`). And two things were only ever sampled: the last
 day of runs, which the nightly run read fifty rows at a time (`run_digest`), and whether
-main's nightly check is passing or has stopped arriving (`read_nightly`). The status
+main's nightly check is passing or has stopped arriving (`read_nightly`); a `pending`
+one that no live run will resolve is settled to `error` on the way (`settle_orphan`). The status
 moves the server's transition table flagged are counted the same way (`status_flags`).
 
 A Worker run that hits its timeout is routed, not re-queued (`worker_timeouts`). The
@@ -100,6 +101,13 @@ SERVER_SOURCES = frozenset({"no_skill_run_start", "no_skill_completion", "run_es
 #: be before its absence is the finding: a day's cadence plus half a day of slack.
 NIGHTLY_CONTEXT = os.environ.get("FACILITATOR_NIGHTLY_CONTEXT", "tester/nightly")
 NIGHTLY_STALE_SECONDS = float(os.environ.get("FACILITATOR_NIGHTLY_STALE_SECONDS", 36 * 3600))
+#: A `pending` nightly older than this is no longer a run in flight: a whole nightly
+#: takes an hour or two, so by then it is hung or dead whatever the pid file says.
+NIGHTLY_PENDING_STALE_SECONDS = float(os.environ.get("FACILITATOR_NIGHTLY_PENDING_STALE_SECONDS", 8 * 3600))
+#: The Tester's nightly state (run-nightly.sh). Its `pid` file exists only while a run is
+#: alive, and this sweep runs on the same machine.
+TESTER_STATE = Path(os.environ.get("FACILITATOR_TESTER_STATE")
+                    or Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "paperclip-tester")
 #: Statuses are read this many commits to a query. The walk itself is bounded by
 #: NIGHTLY_STALE_SECONDS, with NIGHTLY_MAX_COMMITS as a backstop on a burst of merges.
 NIGHTLY_BATCH = 100
@@ -491,16 +499,18 @@ def read_nightly(commits: list[dict], now: float) -> dict:
     """The newest NIGHTLY_CONTEXT status among main's commits, newest commit first.
 
     `stale` covers both ways the check can stop speaking for main: the newest status
-    is older than NIGHTLY_STALE_SECONDS, or the commits searched reach back past that
-    age and carry none. A search that ran out of commits before reaching that age
+    is older than NIGHTLY_STALE_SECONDS (NIGHTLY_PENDING_STALE_SECONDS for a `pending`
+    one, which no run takes that long to resolve), or the commits searched reach back
+    past that age and carry none. A search that ran out of commits before reaching that age
     proves nothing either way and says so with `stale: None`.
     """
     for behind, commit in enumerate(commits):
         for status in (commit.get("status") or {}).get("contexts") or []:
             if status["context"] == NIGHTLY_CONTEXT:
-                age = now - ts(status["createdAt"])
-                return {"sha": commit["oid"], "state": status["state"].lower(), "ageHours": round(age / 3600, 1),
-                        "commitsSince": behind, "stale": age > NIGHTLY_STALE_SECONDS}
+                age, state = now - ts(status["createdAt"]), status["state"].lower()
+                limit = NIGHTLY_PENDING_STALE_SECONDS if state == "pending" else NIGHTLY_STALE_SECONDS
+                return {"sha": commit["oid"], "state": state, "ageHours": round(age / 3600, 1),
+                        "commitsSince": behind, "stale": age > limit}
     reached = now - ts(commits[-1]["committedDate"]) if commits else 0
     return {"sha": None, "state": None, "searched": len(commits),
             "stale": True if reached > NIGHTLY_STALE_SECONDS else None}
@@ -537,9 +547,55 @@ def commit_statuses(project: Path, oids: list[str]) -> dict[str, dict | None]:
     return {node["oid"]: node.get("status") for node in found.values() if node}
 
 
-def nightly(project: Path, now: float) -> dict:
-    """`read_nightly` over main's first-parent commits. A failed read is reported, not
-    raised: the rest of the sweep does not depend on it."""
+def tester_running(state: Path | None = None) -> bool:
+    """Whether a Tester nightly is alive: run-nightly.sh writes `pid` at start and
+    removes it on every exit it gets to run, so a missing file or a dead pid is no run."""
+    try:
+        pid = int(((state or TESTER_STATE) / "pid").read_text().strip())
+        os.kill(pid, 0)
+    except PermissionError:  # alive, owned by someone else
+        return True
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def post_nightly_error(project: Path, sha: str, description: str) -> None:
+    subprocess.run(["gh", "api", "-X", "POST", f"repos/{{owner}}/{{repo}}/statuses/{sha}",
+                    "-f", f"context={NIGHTLY_CONTEXT}", "-f", "state=error", "-f", f"description={description[:140]}"],
+                   cwd=project, capture_output=True, text=True, timeout=60, check=True)
+
+
+def settle_orphan(project: Path, found: dict, dry_run: bool) -> dict:
+    """Replace a `pending` nightly that no live run will ever resolve with `error`.
+
+    The nightly posts `pending` when it starts and its verdict when it ends. A run
+    killed outright (SIGKILL, a lost detached wrapper) never reaches its exit trap,
+    and a trapped one can still fail to post. Either way the commit said `pending`
+    for good, and every reader of the
+    status (an operator, the Coordinator's check of main, this sweep) took a dead
+    run for one still in flight while the commits merged behind it went unchecked.
+    The pid file is the run's own liveness, so it decides, whatever killed the run.
+    The status is read again before the write: a run that finished between the first
+    read and the pid check has posted its verdict, and must not be overwritten.
+    """
+    sha = found.get("sha")
+    if found.get("state") != "pending" or not sha or tester_running():
+        return found
+    contexts = (commit_statuses(project, [sha]).get(sha) or {}).get("contexts") or []
+    if not any(c["context"] == NIGHTLY_CONTEXT and c["state"].lower() == "pending" for c in contexts):
+        return found
+    description = "nightly run ended without posting a verdict; main is unchecked at this commit"
+    print(("DRY " if dry_run else "") + f"nightly {sha[:10]}: pending with no live run, post error", flush=True)
+    if not dry_run:
+        post_nightly_error(project, sha, description)
+    return {**found, "state": "error", "settled": "pending with no live run; posted error"}
+
+
+def nightly(project: Path, now: float, dry_run: bool = False) -> dict:
+    """`read_nightly` over main's first-parent commits, with an orphaned `pending`
+    settled (`settle_orphan`). A failed read is reported, not raised: the rest of the
+    sweep does not depend on it."""
     try:
         # Best effort: a failed fetch leaves an older origin/main, whose statuses are still real.
         git(project, "fetch", "--quiet", "origin", "main", check=False)
@@ -551,7 +607,7 @@ def nightly(project: Path, now: float) -> dict:
                 c["status"] = statuses.get(c["oid"])
             found = read_nightly(commits[:at + len(batch)], now)
             if found["sha"]:
-                return found
+                return settle_orphan(project, found, dry_run)
         return read_nightly(commits, now)
     except (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
         return {"error": f"{type(exc).__name__}: {exc}"[:300]}
@@ -999,11 +1055,11 @@ def sweep(api, project: Path, open_heads: set[str] | None, roster: list[dict], q
     if open_heads is not None and now - previous.get("branchesAt", 0) >= BRANCH_SCAN_SECONDS:
         merged, branches_at = merged_branches(project, open_heads, api.dry_run, now), now
         stranded = stranded_branches(project, api.dry_run, now, lambda ident: task_status(api, ident))
-        main_nightly = nightly(project, now)
+        main_nightly = nightly(project, now, api.dry_run)
     else:
         merged, branches_at = previous.get("branchesOnMain", []), previous.get("branchesAt", 0)
         stranded = previous.get("strandedPushed", [])
-        main_nightly = previous.get("nightly") or nightly(project, now)
+        main_nightly = previous.get("nightly") or nightly(project, now, api.dry_run)
 
     names = {a["id"]: a["name"] for a in roster}
     digest = run_digest(runs, names, now)

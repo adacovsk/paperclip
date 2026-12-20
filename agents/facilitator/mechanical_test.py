@@ -489,6 +489,65 @@ class Nightly(unittest.TestCase):
         self.assertIsNone(m.read_nightly([], NOW)["stale"])
 
 
+class NightlyPending(unittest.TestCase):
+    """A `pending` status is a run in flight only while a run is alive to resolve it."""
+
+    def test_a_pending_older_than_any_run_takes_is_stale(self):
+        self.assertFalse(m.read_nightly([commit("c1", 2, "PENDING")], NOW)["stale"])
+        self.assertTrue(m.read_nightly([commit("c1", 10, "PENDING")], NOW)["stale"])
+        self.assertFalse(m.read_nightly([commit("c1", 10, "SUCCESS")], NOW)["stale"])
+
+    def test_the_pid_file_decides_liveness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.assertFalse(m.tester_running(state))
+            (state / "pid").write_text(str(os.getpid()))
+            self.assertTrue(m.tester_running(state))
+            dead = subprocess.Popen(["true"]); dead.wait()
+            (state / "pid").write_text(str(dead.pid))
+            self.assertFalse(m.tester_running(state))
+            (state / "pid").write_text("garbage")
+            self.assertFalse(m.tester_running(state))
+
+    def settle(self, found, running, current_state, dry_run=False):
+        posted: list[tuple] = []
+        saved = (m.tester_running, m.commit_statuses, m.post_nightly_error)
+        try:
+            m.tester_running = lambda state=None: running
+            m.commit_statuses = lambda project, oids: {oids[0]: {"contexts": [
+                {"context": m.NIGHTLY_CONTEXT, "state": current_state, "createdAt": iso(3)}]}}
+            m.post_nightly_error = lambda project, sha, desc: posted.append((sha, desc))
+            got = m.settle_orphan(Path("."), found, dry_run)
+        finally:
+            m.tester_running, m.commit_statuses, m.post_nightly_error = saved
+        return got, posted
+
+    PENDING = {"sha": "c1", "state": "pending", "ageHours": 3.0, "commitsSince": 4, "stale": False}
+
+    def test_a_pending_with_no_live_run_is_settled_to_error(self):
+        got, posted = self.settle(self.PENDING, running=False, current_state="PENDING")
+        self.assertEqual([sha for sha, _ in posted], ["c1"])
+        self.assertEqual(got["state"], "error")
+        self.assertIn("settled", got)
+
+    def test_a_live_run_keeps_its_pending(self):
+        got, posted = self.settle(self.PENDING, running=True, current_state="PENDING")
+        self.assertEqual((got, posted), (self.PENDING, []))
+
+    def test_a_verdict_posted_since_the_first_read_is_not_overwritten(self):
+        got, posted = self.settle(self.PENDING, running=False, current_state="SUCCESS")
+        self.assertEqual((got, posted), (self.PENDING, []))
+
+    def test_a_dry_run_reports_the_settlement_and_posts_nothing(self):
+        got, posted = self.settle(self.PENDING, running=False, current_state="PENDING", dry_run=True)
+        self.assertEqual((got["state"], posted), ("error", []))
+
+    def test_a_verdict_is_never_touched(self):
+        failure = {**self.PENDING, "state": "failure"}
+        got, posted = self.settle(failure, running=False, current_state="FAILURE")
+        self.assertEqual((got, posted), (failure, []))
+
+
 class NightlyWalk(unittest.TestCase):
     """`nightly` walks main's first-parent history in a real repo; the status read is stubbed."""
 
