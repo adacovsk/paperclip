@@ -394,16 +394,18 @@ rm -f "$CLOUD_VERIFY_DIR"/AA-16.cloud.*
 P="$(launched AA-16)"
 check "plain verify forbids rebasing"      "$(printf '%s' "$P" | grep -c 'Do NOT rebase or merge')" 1
 check "plain verify runs at low effort"    "$(printf '%s' "$P" | grep -c -- '--effort low')" 1
-check "plain verify names its model"       "$(printf '%s' "$P" | grep -c -- '--model claude-opus-5-5 --effort low --cloud')" 1
+check "plain verify names its model"       "$(printf '%s' "$P" | grep -c -- '--model claude-sonnet-5-6 --effort low --cloud')" 1
 : > "$CLOUD_VERIFY_DIR/AA-16.cloud.resolve"
 P="$(launched AA-16)"
 check "resolve verify rebases onto main"   "$(printf '%s' "$P" | grep -c 'CONFLICTS WITH CURRENT main')" 1
 check "resolve verify reports rebased-onto" "$(printf '%s' "$P" | grep -c 'rebased-onto:')" 1
-check "resolve verify runs at high effort" "$(printf '%s' "$P" | grep -c -- '--effort high')" 1
-check "resolve verify names its model"     "$(printf '%s' "$P" | grep -c -- '--model claude-opus-5-5 --effort high --cloud')" 1
+check "resolve verify runs like a plain one" "$(printf '%s' "$P" | grep -c -- '--model claude-sonnet-5-6 --effort low --cloud')" 1
+P="$(CLOUD_VERIFY_RESOLVE_MODEL=claude-opus-5-6 CLOUD_VERIFY_RESOLVE_EFFORT=high launched AA-16)"
+check "  ...unless it is raised on its own" "$(printf '%s' "$P" | grep -c -- '--model claude-opus-5-6 --effort high --cloud')" 1
 rm -f "$CLOUD_VERIFY_DIR/AA-16.cloud.resolve"; : > "$CLOUD_VERIFY_DIR/AA-16.cloud.wide"
 echo "guard suite failed" > "$CLOUD_VERIFY_DIR/AA-16.cloud.prior-rejection"
 P="$(launched AA-16)"
+check "wide verify runs like a plain one"       "$(printf '%s' "$P" | grep -c -- '--model claude-sonnet-5-6 --effort low --cloud')" 1
 check "wide verify widens scope"           "$(printf '%s' "$P" | grep -c 'WIDE SCOPE')" 1
 check "a retry is told why"                "$(printf '%s' "$P" | grep -c 'for this reason: guard suite failed')" 1
 rm -f "$CLOUD_VERIFY_DIR"/AA-16.cloud.*
@@ -877,7 +879,7 @@ EOF
 cat > "$BIN/gate-held" <<EOF
 #!/usr/bin/env bash
 [ "\$1" = check ] || exit 0
-echo x >> "$DIR/gate.checks"
+echo "\$CLOUD_PACE_MODEL" >> "$DIR/gate.checks"
 [ "\$(wc -l < "$DIR/gate.checks")" -le 2 ] && { echo "main is red"; exit 3; }
 exit 0
 EOF
@@ -892,6 +894,10 @@ check "a fresh watcher takes over"              "$(grep -c 'watch AA-45 task/AA-
 check "  ...in the same mode"                   "$([ -f "$CLOUD_VERIFY_DIR/AA-45.cloud.wide" ] && echo yes)" yes
 check "no sentinel is written"                  "$([ -f "$CLOUD_VERIFY_DIR/AA-45.exit" ] && echo yes || echo no)" no
 check "the log says why it waited, once"        "$(grep -c '^held: main is red$' "$CLOUD_VERIFY_DIR/AA-45.cloud.log")" 1
+check "the gate is told a verify's model"       "$(sort -u "$DIR/gate.checks")" claude-sonnet-5-6
+rm -f "$DIR/gate.checks" "$DIR/held-detached" "$CLOUD_VERIFY_DIR/AA-45.cloud.wide"; : > "$CLOUD_VERIFY_DIR/AA-45.cloud.resolve"
+CLOUD_VERIFY_RESOLVE_MODEL=claude-opus-5-6 CLOUD_VERIFY_GATE="$BIN/gate-held" CLOUD_VERIFY_HOLD_POLL=0 "$CV" watch AA-45 task/AA-45 V-45 >/dev/null 2>&1
+check "  ...and a resolve's, when it differs"                    "$(sort -u "$DIR/gate.checks")" claude-opus-5-6
 rm -f "$BIN/setsid" "$BIN/systemd-run" "$BIN/session"
 export CLOUD_SESSION="$BIN/session-default"
 

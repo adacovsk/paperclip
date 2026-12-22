@@ -29,6 +29,14 @@ stalls until the reset. The endpoint is the one Claude Code's own usage display
 reads; it is not a published API, so a changed shape is expected eventually and
 must degrade to "lane off", not to a crash a caller might read as permission.
 
+OPUS AND SONNET CAN HAVE A WEEKLY LIMIT OF THEIR OWN, reported beside the shared
+one as `seven_day_opus` and `seven_day_sonnet`. It stops only that family, so it
+holds only the launches that run on it: `--limit-state` applies the same ceiling
+to the family of CLOUD_PACE_MODEL, which cloud-verify.sh sets per launch. The 1 or 0
+the other callers read stays on the shared limit, because the work they scale
+runs on other models too. An account without such a limit reports no window,
+and the shared one decides alone.
+
 The five-hour session limit does not gate the lane. It resets within hours,
 so hitting it costs an afternoon; only the weekly limit can stall the agents
 for days. Do not re-add a session ceiling here: closing on it sends verifies
@@ -148,15 +156,28 @@ def limit_state() -> str:
     """`open`, `closed <reset epoch>` or `unknown`: the same gate, for a caller that waits.
 
     launch-gate.sh holds launches until the reset, so it needs the time, and it
-    needs an unreadable meter told apart from a spent week.
+    needs an unreadable meter told apart from a spent week. With both the shared
+    limit and the model's own reached, the later reset is the one to wait for.
     """
     try:
         usage = read_usage()
-        open_, _ = is_open(usage, env_float("CLOUD_PACE_NOW", time.time()))
-        reset = int(datetime.fromisoformat(usage["seven_day"]["resets_at"]).timestamp())
+        windows = [usage["seven_day"]]
+        own = usage.get(model_window(os.environ.get("CLOUD_PACE_MODEL", "")))
+        if own and own.get("utilization") is not None:
+            windows.append(own)
+        resets = [
+            int(datetime.fromisoformat(w["resets_at"]).timestamp())
+            for w in windows
+            if float(w["utilization"]) >= WEEK_CEILING
+        ]
     except Exception:
         return "unknown"
-    return "open" if open_ else f"closed {reset}"
+    return f"closed {max(resets)}" if resets else "open"
+
+
+def model_window(model: str) -> str:
+    """The usage key of the weekly limit that `model`'s family has to itself, or ""."""
+    return next((f"seven_day_{f}" for f in ("opus", "sonnet") if f in model), "")
 
 
 def main() -> int:

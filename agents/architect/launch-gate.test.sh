@@ -32,6 +32,21 @@ gate limited $((NOW + 3600)); touch -d '-20 minutes' "$S/.usage-limit"; gate che
 check "a session limit is waited out" "$RC" 3
 at $((NOW + 3601)) check T-1;                  check "  ...until its reset" "$RC" 0
 
+# A family's own weekly limit, beside the shared one: <shared %> <family> <family %>
+own() { printf '{"seven_day":{"utilization":%s,"resets_at":"%s"},"seven_day_%s":{"utilization":%s,"resets_at":"%s"}}' \
+  "$1" "$(date -u -d "@$((NOW + 100000))" +%Y-%m-%dT%H:%M:%S+00:00)" "$2" "$3" "$(date -u -d "@$((NOW + 200000))" +%Y-%m-%dT%H:%M:%S+00:00)" > "$D/usage.json"; }
+export CLOUD_PACE_MODEL=claude-sonnet-5-6
+reset; own 40 sonnet 60; gate check T-1;       check "the model's own limit has room -> launch" "$RC" 0
+own 40 sonnet 100; gate check T-1;             check "the model's own limit reached -> hold" "$RC" 3
+at $((NOW + 200001)) check T-1;                check "  ...until its reset" "$RC" 0
+own 100 sonnet 100; at $((NOW + 100001)) check T-1; check "both reached -> the later reset" "$RC" 3
+own 40 opus 100; gate check T-1;               check "another model's limit does not hold" "$RC" 0
+CLOUD_PACE_MODEL=claude-opus-5-6 gate check T-1; check "  ...but holds that model" "$RC" 3
+printf '{"seven_day":{"utilization":40,"resets_at":null},"seven_day_sonnet":null}' > "$D/usage.json"
+gate check T-1;                                check "no limit of its own -> the shared one decides" "$RC" 0
+own 40 sonnet 100; check "the shared 1 or 0 does not read it" "$(python3 "$HERE/cloud-pace.py" 2>/dev/null)" 1
+unset CLOUD_PACE_MODEL
+
 echo "red main:"
 reset; red T-1 "$A"; gate check T-9;           check "one marker is not a red main" "$RC" 0
 red T-2 "$A"; gate check T-9;                  check "two markers hold the lane" "$RC" 3
