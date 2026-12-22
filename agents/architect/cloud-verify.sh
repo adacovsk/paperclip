@@ -104,16 +104,14 @@ GATE="${CLOUD_VERIFY_GATE:-$(dirname "$0")/launch-gate.sh}"
 # What the cloud sessions run on; this is the only place that picks it. Named, not
 # left to the launching user's default, so a change to that default does not
 # silently change what every VM runs. The launching `claude` has to be recent
-# enough to know the models (2.1.354 for Sonnet 5.6 and Opus 5.6).
+# enough to know the model (2.1.354 for Sonnet 5.6).
 #
-# A verify is mostly mechanics: run the gates, fix what the compiler names.
-# Resolving a conflict with main is judgement, so it gets the larger model. Both
-# run at low effort by the operator's choice. Resolves used to run at high,
-# because at low a session tended to restore the pre-split structure instead of
-# porting the task onto main's; if they start coming back that way, raise
-# RESOLVE_EFFORT alone.
+# A verify and a conflict resolve run on the same, by the operator's choice.
+# Resolves used to run on Opus at high effort, because at low a session tended to
+# restore the pre-split structure instead of porting the task onto main's; if they
+# start coming back that way, raise the RESOLVE_ pair alone.
 MODEL="${CLOUD_VERIFY_MODEL:-claude-sonnet-5-6}"
-RESOLVE_MODEL="${CLOUD_VERIFY_RESOLVE_MODEL:-claude-opus-5-6}"
+RESOLVE_MODEL="${CLOUD_VERIFY_RESOLVE_MODEL:-$MODEL}"
 EFFORT="${CLOUD_VERIFY_EFFORT:-low}"
 RESOLVE_EFFORT="${CLOUD_VERIFY_RESOLVE_EFFORT:-$EFFORT}"
 # A sandbox can fail to come up at all (`provision_error_category: rate_limited`)
