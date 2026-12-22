@@ -414,10 +414,18 @@ the run. Exit 1 → not offloaded: the lane is off (launch the local chain as
 usual), or the worktree cannot be published (wrong branch, uncommitted
 changes, origin unreachable — comment the reason and escalate to operator).
 **The lane and local builds are exclusive**: while `ARCHITECT_CLOUD_LANE=1` is
-set, every verify goes to the cloud with no usage gate and no concurrency
-bound, and `local-verify.sh` hands its launch to `offload` instead of building
-here. Only the operator turns the lane off to build locally. Never call `watch`
+set, every verify goes to the cloud with no concurrency bound, and
+`local-verify.sh` hands its launch to `offload` instead of building here. Only the operator turns the lane off to build locally. Never call `watch`
 or `launch` directly.
+
+**A launch that cannot pass yet waits; it is not yours to retry.** `offload` still
+exits `0`, and its output ends `held: <why>`: the weekly limit is reached, or
+`main` is red (base-red markers from two tasks agree). The watcher waits at
+`launch-gate.sh` and then offloads on the current `main` by itself, so exit the
+run. While `main` is red, one held verify at a time goes out to see whether a new
+`main` is fixed, and the first pass releases the rest. A main-repair is never held
+for a red `main`: offload it with `CLOUD_VERIFY_MAIN_REPAIR=1` as always.
+Your `.base-red` marker is what tells the gate, so never skip it.
 
 **The VM's commits are untrusted until this box accepts them.** The VM builds the
 exact head you pushed and publishes only to its own `cloud-verify/` branch.

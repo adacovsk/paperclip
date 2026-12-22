@@ -4,9 +4,10 @@
 Prints 1 (lane open) or 0 (lane closed). The lane is open until weekly usage
 reaches WEEK_CEILING. While it is open every verify goes to the cloud with no
 concurrency bound and the Coordinator's `pace-scale.py` runs supply at full
-width; once it closes, the local build box carries the verify queue and
-promotion of new work stops, so the quota left under the ceiling lands finished
-work. The ceiling sits below 100 because an exhausted weekly limit stalls every
+width; once it closes, new launches wait for the reset (`launch-gate.sh`, which
+reads `--limit-state`) and promotion of new work stops, so the quota left under
+the ceiling lands finished work. The ceiling sits below 100 because an
+exhausted weekly limit stalls every
 agent, not just the verifies.
 
 ONE GATE, ONE NUMBER. Every caller that throttles on quota reads this script,
@@ -143,7 +144,25 @@ def is_open_now() -> tuple[bool, str]:
         return False, f"usage unreadable ({type(exc).__name__}: {exc})"
 
 
+def limit_state() -> str:
+    """`open`, `closed <reset epoch>` or `unknown`: the same gate, for a caller that waits.
+
+    launch-gate.sh holds launches until the reset, so it needs the time, and it
+    needs an unreadable meter told apart from a spent week.
+    """
+    try:
+        usage = read_usage()
+        open_, _ = is_open(usage, env_float("CLOUD_PACE_NOW", time.time()))
+        reset = int(datetime.fromisoformat(usage["seven_day"]["resets_at"]).timestamp())
+    except Exception:
+        return "unknown"
+    return "open" if open_ else f"closed {reset}"
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--limit-state"]:
+        print(limit_state())
+        return 0
     open_, why = is_open_now()
     print(1 if open_ else 0)
     print(f"cloud-pace: {'open' if open_ else 'closed'} — {why}", file=sys.stderr)
