@@ -101,6 +101,21 @@ STATE_DIR="${CLOUD_VERIFY_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/paperclip-verify}
 DEADLINE="${CLOUD_VERIFY_DEADLINE:-10800}"
 CLOUD_SESSION="${CLOUD_SESSION:-$(dirname "$0")/cloud-session.sh}"
 GATE="${CLOUD_VERIFY_GATE:-$(dirname "$0")/launch-gate.sh}"
+# What the cloud sessions run on; this is the only place that picks it. Named, not
+# left to the launching user's default, so a change to that default does not
+# silently change what every VM runs. The launching `claude` has to be recent
+# enough to know the models (2.1.354 for Sonnet 5.6 and Opus 5.6).
+#
+# A verify is mostly mechanics: run the gates, fix what the compiler names.
+# Resolving a conflict with main is judgement, so it gets the larger model. Both
+# run at low effort by the operator's choice. Resolves used to run at high,
+# because at low a session tended to restore the pre-split structure instead of
+# porting the task onto main's; if they start coming back that way, raise
+# RESOLVE_EFFORT alone.
+MODEL="${CLOUD_VERIFY_MODEL:-claude-sonnet-5-6}"
+RESOLVE_MODEL="${CLOUD_VERIFY_RESOLVE_MODEL:-claude-opus-5-6}"
+EFFORT="${CLOUD_VERIFY_EFFORT:-low}"
+RESOLVE_EFFORT="${CLOUD_VERIFY_RESOLVE_EFFORT:-$EFFORT}"
 # A sandbox can fail to come up at all (`provision_error_category: rate_limited`)
 # within a second of launch. The session then reads as idle and never publishes,
 # so a watcher that only waits for the verdict ref spends the full DEADLINE on it,
@@ -122,6 +137,12 @@ die() { printf 'cloud-verify: %s\n' "$*" >&2; exit "${2:-96}"; }
 # task id is load-bearing: a verdict from an earlier push of the same branch
 # would otherwise be read as a verdict about the current code.
 ref_for() { printf 'refs/heads/cloud-verify/%s/%s' "$1" "$2"; }
+
+model_for() { if [ -f "$STATE_DIR/$1.cloud.resolve" ]; then echo "$RESOLVE_MODEL"; else echo "$MODEL"; fi; }
+
+# The gate is told the model, because Opus and Sonnet can each have a weekly limit
+# of their own beside the shared one (cloud-pace.py).
+gate_check() { CLOUD_PACE_MODEL="$(model_for "$1")" "$GATE" check "$1" 2>/dev/null; }
 
 verify_prompt() {
   local task="$1" head="$2" ref="$3" cap="$4" repair="${5:-0}" resolve="${6:-0}" wide="${7:-0}" prior="${8:-}"
@@ -324,17 +345,14 @@ cmd_launch() {
 
   # `--model` and `--effort` must precede `--cloud`: `--cloud` takes an optional
   # description, so `--cloud --effort low "..."` swallows the flag and the prompt
-  # never arrives. The model is named, not left to the launching user's default,
-  # so a change to that default does not silently change what every VM runs.
-  local repair=0 resolve=0 wide=0 prior="" effort="${CLOUD_VERIFY_EFFORT:-low}" model="${CLOUD_VERIFY_MODEL:-claude-opus-5-5}"
+  # never arrives.
+  local repair=0 resolve=0 wide=0 prior="" effort="$EFFORT"
   [ -f "$STATE_DIR/$task.cloud.main-repair" ] && repair=1
   [ -f "$STATE_DIR/$task.cloud.wide" ] && wide=1
   prior="$(cat "$STATE_DIR/$task.cloud.prior-rejection" 2>/dev/null)"
-  # Conflict resolution is judgement, not mechanics: at low effort a session
-  # restores the pre-split structure instead of porting onto main's.
-  [ -f "$STATE_DIR/$task.cloud.resolve" ] && { resolve=1; effort="${CLOUD_VERIFY_RESOLVE_EFFORT:-high}"; }
+  [ -f "$STATE_DIR/$task.cloud.resolve" ] && { resolve=1; effort="$RESOLVE_EFFORT"; }
   space_launch
-  out="$(script -qec "claude --model $model --effort $effort --cloud $(printf '%q' "$(verify_prompt "$task" "$head" "$ref" "${CLOUD_VERIFY_FIX_CAP:-3}" "$repair" "$resolve" "$wide" "$prior")")" /dev/null 2>&1)"
+  out="$(script -qec "claude --model $(model_for "$task") --effort $effort --cloud $(printf '%q' "$(verify_prompt "$task" "$head" "$ref" "${CLOUD_VERIFY_FIX_CAP:-3}" "$repair" "$resolve" "$wide" "$prior")")" /dev/null 2>&1)"
   sid="$(printf '%s' "$out" | sed -n 's/.*\(session_[A-Za-z0-9]\{8,\}\).*/\1/p' | head -1)"
   [ -n "$sid" ] || { printf '%s\n' "$out" >&2; die "no session id in launch output"; }
 
@@ -522,7 +540,7 @@ cmd_watch() {
 # verify, so no sweep relaunches the task or wakes a model over it meanwhile.
 await_gate() {
   local why last="" waited=0
-  while why="$("$GATE" check "$1" 2>/dev/null)"; [ $? -eq 3 ]; do
+  while why="$(gate_check "$1")"; [ $? -eq 3 ]; do
     [ "$why" = "$last" ] || echo "held: $why" >> "$STATE_DIR/$1.cloud.log"
     last="$why"; waited=1
     sleep "${CLOUD_VERIFY_HOLD_POLL:-300}"
@@ -1021,7 +1039,7 @@ cmd_offload() {
     fi
   done
   local why held=""
-  why="$("$GATE" check "$task" 2>/dev/null)"; [ $? -ne 3 ] || held=", held: $why"
+  why="$(gate_check "$task")"; [ $? -ne 3 ] || held=", held: $why"
   detach "$task" watch "$task" "$branch" "$verify_task"
   echo "offloaded $task$held"
 }
