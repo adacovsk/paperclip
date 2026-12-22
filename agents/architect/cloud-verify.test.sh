@@ -24,6 +24,9 @@ printf '#!/usr/bin/env bash\necho "$*" >> %s\n' "$DIR/open-draft.log" > "$BIN/op
 export CLOUD_VERIFY_OPEN_DRAFT="$BIN/open-draft"
 printf '#!/usr/bin/env bash\necho "{}"\n' > "$BIN/session-default"; chmod +x "$BIN/session-default"
 export CLOUD_SESSION="$BIN/session-default"
+# launch-gate.sh has its own test, and would read the real usage meter here.
+printf '#!/usr/bin/env bash\necho "$*" >> %s\n' "$DIR/gate.log" > "$BIN/gate-open"; chmod +x "$BIN/gate-open"
+export CLOUD_VERIFY_GATE="$BIN/gate-open"
 
 trap 'rm -rf "$DIR"' EXIT
 PASS=0; FAIL=0
@@ -284,7 +287,7 @@ check "open lane has no concurrency bound" "$(wc -l < "$DIR/setsid.log")" 6
 check "offload pushes each task"             "$(wc -l < "$PUSH_LOG")" 6
 check "offload push skips the pre-push hook" "$(grep -vc -- '--no-verify' "$PUSH_LOG")" 0
 usage 98 6
-OFFLOAD_TASK=AA-11 "$CV" offload AA-11 task/AA-11 >/dev/null 2>&1; check "week ceiling does not gate the lane -> 0" "$?" 0
+OFFLOAD_TASK=AA-11 "$CV" offload AA-11 task/AA-11 >/dev/null 2>&1; check "week ceiling does not refuse the offload -> 0" "$?" 0
 usage 38 6
 echo "guard suite failed" > "$CLOUD_VERIFY_DIR/AA-12.cloud.rejected"
 OFFLOAD_TASK=AA-12 "$CV" offload AA-12 task/AA-12 >/dev/null 2>&1; check "rejection with no recorded head -> re-offloaded" "$?" 0
@@ -838,6 +841,59 @@ check "  ...launched 1 + 2 retries"    "$(wc -l < "$DIR/launches" 2>/dev/null | 
 check "  ...each dead session deleted" "$(grep -c '^DELETE session_01ABCDEFGH$' "$DIR/session.calls" 2>/dev/null)" 2
 rm -f "$CLOUD_VERIFY_DIR"/AA-41.* "$DIR/launches"
 export CLOUD_SESSION="$BIN/session-default"; rm -f "$BIN/session"
+
+echo "a session that stopped on a usage limit:"
+limited_session() {  # status_bucket
+  cat > "$BIN/session" <<EOF
+#!/usr/bin/env bash
+case "\$1" in
+  GET)    echo '{"status_bucket":"$1"}' ;;
+  EVENTS) echo '{"data":[{"type":"env_manager_log","data":{"extra":{"step_id":"start_cc","step_status":"completed"}}},{"type":"result","data":{"api_error":"usage_limit_reached","rate_limit_info":{"status":"rejected","resetsAt":4102444800}}}]}' ;;
+esac
+EOF
+  chmod +x "$BIN/session"; export CLOUD_SESSION="$BIN/session"; rm -f "$DIR/gate.log"
+}
+seed_state AA-44 "refs/heads/cloud-verify/AA-44/bbb222" "$NOW"; echo session_z > "$CLOUD_VERIFY_DIR/AA-44.cloud.session"
+make_git ""
+limited_session failed
+"$CV" poll AA-44 >/dev/null 2>&1;              check "stopped on the limit -> 93"         "$?" 93
+check "  ...the gate is told the reset time" "$(cat "$DIR/gate.log" 2>/dev/null)" "limited 4102444800"
+limited_session working
+"$CV" poll AA-44 >/dev/null 2>&1;              check "a session still working -> 75"      "$?" 75
+limited_session failed
+"$CV" rewatch AA-44 >/dev/null 2>&1
+check "a resumed watcher reports it as 99"   "$(cat "$CLOUD_VERIFY_DIR/AA-44.exit" 2>/dev/null)" 99
+
+echo "a held launch waits, then offloads afresh:"
+cat > "$BIN/git" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in rev-parse) echo bbb222 ;; branch) echo task/AA-45 ;; merge-base) echo aaa111 ;; *) exit 0 ;; esac
+EOF
+chmod +x "$BIN/git"
+cat > "$BIN/script" <<EOF
+#!/usr/bin/env bash
+echo x >> "$DIR/held-launches"; echo "View: .../session_01ABCDEFGH?from=cli"
+EOF
+cat > "$BIN/gate-held" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = check ] || exit 0
+echo x >> "$DIR/gate.checks"
+[ "\$(wc -l < "$DIR/gate.checks")" -le 2 ] && { echo "main is red"; exit 3; }
+exit 0
+EOF
+printf '#!/usr/bin/env bash\necho "$*" >> "%s/held-detached"\n' "$DIR" > "$BIN/setsid"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$BIN/systemd-run"
+chmod +x "$BIN/script" "$BIN/gate-held" "$BIN/setsid" "$BIN/systemd-run"
+: > "$CLOUD_VERIFY_DIR/AA-45.cloud.wide"
+CLOUD_VERIFY_GATE="$BIN/gate-held" CLOUD_VERIFY_HOLD_POLL=0 "$CV" watch AA-45 task/AA-45 V-45 >/dev/null 2>&1
+for _ in $(seq 50); do [ -s "$DIR/held-detached" ] && break; sleep 0.1; done
+check "no session is started on the stale head" "$([ -f "$DIR/held-launches" ] && echo yes || echo no)" no
+check "a fresh watcher takes over"              "$(grep -c 'watch AA-45 task/AA-45 V-45' "$DIR/held-detached" 2>/dev/null)" 1
+check "  ...in the same mode"                   "$([ -f "$CLOUD_VERIFY_DIR/AA-45.cloud.wide" ] && echo yes)" yes
+check "no sentinel is written"                  "$([ -f "$CLOUD_VERIFY_DIR/AA-45.exit" ] && echo yes || echo no)" no
+check "the log says why it waited, once"        "$(grep -c '^held: main is red$' "$CLOUD_VERIFY_DIR/AA-45.cloud.log")" 1
+rm -f "$BIN/setsid" "$BIN/systemd-run" "$BIN/session"
+export CLOUD_SESSION="$BIN/session-default"
 
 echo "INCONCLUSIVE verdict:"
 seed_state AA-1 "$REF" "$NOW"; make_git "$REF"

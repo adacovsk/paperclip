@@ -79,7 +79,8 @@ refused() {
 offload() {
   rm -f "$S/$task.exit" "$S/$task.cloud.refused"
   if cv_out="$("$CV" offload "$task" "$branch" "$verify" 2>&1)"; then
-    say "relaunched in the cloud lane ($1)"; exit 0
+    case "$cv_out" in *", held: "*) held="; held: ${cv_out##*, held: }" ;; *) held="" ;; esac
+    say "relaunched in the cloud lane ($1)$held"; exit 0
   fi
   refused "$cv_out"
   [ "$branch" = "task/$task" ] || { say "the cloud lane refused the offload ($reason), and $branch has no local lane ($1)"; exit 1; }

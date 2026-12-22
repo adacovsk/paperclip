@@ -100,6 +100,10 @@ git -C "$PAPERCLIP_PROJECT" fetch -q origin main 2>/dev/null
 MAIN="$(git -C "$PAPERCLIP_PROJECT" rev-parse -q --verify origin/main)" \
   || { echo "requeue-base-red: cannot read origin/main in $PAPERCLIP_PROJECT" >&2; exit 2; }
 
+# The requeues below delete the markers that say `main` is red. Record it first, so
+# the launches they lead to are still held to one probe at a time (launch-gate.sh).
+[ "$DRY" = 1 ] || ( cd "$PAPERCLIP_PROJECT" && "$(dirname "$(readlink -f "$0")")/launch-gate.sh" refresh ) >/dev/null 2>&1 9>&- || true
+
 api() { # method path [json]
   local auth=()
   [ -n "${PAPERCLIP_API_KEY:-}" ] && auth=(-H "Authorization: Bearer $PAPERCLIP_API_KEY")

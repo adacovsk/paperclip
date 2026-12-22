@@ -1753,6 +1753,21 @@ class DispatcherLaunch(unittest.TestCase):
         dispatch.tend_launch(api, self.agents, self.verify(), "T-1")
         self.assertEqual(api.writes, [])
 
+    def test_a_verify_waiting_at_the_launch_gate_is_left_alone(self):
+        # Its watcher is alive and has recorded no launch: nothing died here.
+        alive, dispatch.watcher_alive = dispatch.watcher_alive, lambda parent: True
+        self.addCleanup(setattr, dispatch, "watcher_alive", alive)
+        api = SweepApi()
+        dispatch.tend_launch(api, self.agents, self.verify(), "T-1")
+        self.assertEqual(api.writes, [])
+
+    def test_a_held_launch_is_not_reported_as_building(self):
+        self.said = "relaunch-verify T-1: relaunched in the cloud lane (first launch); held: main is red"
+        api = SweepApi()
+        self.assertTrue(dispatch.launch_verify(api, self.agents, self.verify(), {"identifier": "T-1"}))
+        comments = [w[2]["body"] for w in api.writes if w[0] == "POST" and w[1].endswith("/comments")]
+        self.assertIn("the cloud lane holds it", comments[0])
+
     def test_a_held_verify_launched_moments_ago_is_left_alone(self):
         (dispatch.VERIFY_DIR / "T-1.log").write_text("local-verify: launching T-1 for V-1\n")
         api = SweepApi()

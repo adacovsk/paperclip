@@ -2029,11 +2029,12 @@ def launch_verify(api: Api, agents: dict, verify: dict, parent: dict) -> bool:
     out = run_relaunch(verify, parent["identifier"], "launch", express=priority_verify(parent))
     if out is not None and out.returncode == 0:
         note = (out.stdout.strip().splitlines() or [""])[-1]
-        where = "this machine is" if "launched locally" in note else "the cloud lane is"
+        where = "this machine is building it" if "launched locally" in note else \
+            "the cloud lane holds it until it can pass" if "held: " in note else "the cloud lane is building it"
         try:
             api.write(
                 "POST", f"/issues/{verify['id']}/comments",
-                {"body": f"Launched by the Dispatcher, no model run: {where} building it. "
+                {"body": f"Launched by the Dispatcher, no model run: {where}. "
                          "The Verify stays assigned to the Dispatcher until a result needs the Architect."
                          f"\n\n`{note}`"},
                 f"verify  {verify['identifier']}: launched",
@@ -2399,12 +2400,14 @@ def tend_launch(api: Api, agents: dict, verify: dict, parent: str, held: bool = 
     log = VERIFY_DIR / f"{parent}.log"
     if local_build_alive(parent) or (log.exists() and time.time() - log.stat().st_mtime < 120):
         return  # a fresh log is a local launch the census may not see yet
+    if watcher_alive(parent):
+        return  # building, or held at launch-gate.sh with no launch recorded yet
     launched = VERIFY_DIR / f"{parent}.cloud.launched"
     if not launched.exists():
         if held:
             hand_to_architect(api, agents, verify, "no live local build and no cloud launch is recorded for it")
         return
-    if watcher_alive(parent) or time.time() - launched.stat().st_mtime < 600:
+    if time.time() - launched.stat().st_mtime < 600:
         return
     if api.dry_run:
         print(f"verify  {verify['identifier']}: would resume its dead cloud watcher", flush=True)

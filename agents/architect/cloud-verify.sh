@@ -77,6 +77,11 @@
 #       or the VM reported INCONCLUSIVE because a gate hit its time limit) — relaunch
 #   92  internal only, never a sentinel: the session's sandbox never started.
 #       await_verdict relaunches it itself, and gives up as 99.
+#   93  internal only, never a sentinel: the session stopped on a usage limit.
+#       Nothing was judged; the watcher holds until the reset and offloads again.
+#
+# Every launch passes launch-gate.sh first, and waits there while the weekly
+# limit is reached or main is red.
 set -uo pipefail
 
 STATE_DIR="${CLOUD_VERIFY_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/paperclip-verify}"
@@ -95,6 +100,7 @@ STATE_DIR="${CLOUD_VERIFY_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/paperclip-verify}
 # finished verdicts and pays for the build twice.
 DEADLINE="${CLOUD_VERIFY_DEADLINE:-10800}"
 CLOUD_SESSION="${CLOUD_SESSION:-$(dirname "$0")/cloud-session.sh}"
+GATE="${CLOUD_VERIFY_GATE:-$(dirname "$0")/launch-gate.sh}"
 # A sandbox can fail to come up at all (`provision_error_category: rate_limited`)
 # within a second of launch. The session then reads as idle and never publishes,
 # so a watcher that only waits for the verdict ref spends the full DEADLINE on it,
@@ -382,6 +388,35 @@ else:
 ' 2>/dev/null || echo pending
 }
 
+# When a session that stopped on a usage limit may be tried again (epoch), or
+# nothing. Such a session reads as failed and never publishes, so waiting on its
+# ref spent the whole DEADLINE and then relaunched it into the same limit. The
+# event log is read only once the session's last turn failed.
+limit_reset() {
+  local sid
+  sid="$(cat "$STATE_DIR/$1.cloud.session" 2>/dev/null)"
+  [ -n "$sid" ] || return 0
+  case "$(session_status "$1" | tr '[:upper:]' '[:lower:]')" in *failed) ;; *) return 0 ;; esac
+  "$CLOUD_SESSION" EVENTS "$sid" 2>/dev/null | python3 -c '
+import json, sys, time
+hit, resets = False, []
+def walk(x):
+    global hit
+    if isinstance(x, dict):
+        hit = hit or x.get("api_error") == "usage_limit_reached"
+        if x.get("status") == "rejected" and isinstance(x.get("resetsAt"), (int, float)):
+            resets.append(int(x["resetsAt"]))
+        for v in x.values(): walk(v)
+    elif isinstance(x, list):
+        for v in x: walk(v)
+try:
+    walk(json.load(sys.stdin))
+except Exception:
+    sys.exit()
+if hit:
+    print(max(resets) if resets else int(time.time()) + 3600)' 2>/dev/null
+}
+
 cmd_poll() {
   local task="${1:?task id}"
   local ref_file="$STATE_DIR/$task.cloud.ref"
@@ -400,6 +435,12 @@ cmd_poll() {
       started) : > "$STATE_DIR/$task.cloud.started" ;;
       failed:*) die "session $(cat "$STATE_DIR/$task.cloud.session" 2>/dev/null) never started (${start#failed:})" 92 ;;
     esac
+    local reset
+    reset="$(limit_reset "$task")"
+    if [ -n "$reset" ]; then
+      "$GATE" limited "$reset"
+      die "session $(cat "$STATE_DIR/$task.cloud.session" 2>/dev/null) stopped on a usage limit" 93
+    fi
     [ $((now - launched)) -lt "$DEADLINE" ] && exit 75
     die "no verdict after ${DEADLINE}s — session never published; relaunch" 99
   fi
@@ -450,6 +491,8 @@ cmd_watch() {
   # build, and the re-dispatch that follows offloads the same task a second time.
   echo $$ > "$STATE_DIR/$task.pid"
 
+  if ! await_gate "$task"; then reoffload "$task" "$branch"; return 0; fi
+
   # Subshells are load-bearing, not style: cmd_launch/cmd_poll reach terminal
   # states via `die`/`exit`, which would take this driver down with them and
   # leave no sentinel at all — the silent-strand failure the 99 sentinel exists
@@ -471,6 +514,35 @@ cmd_watch() {
     "${CLOUD_VERIFY_OPEN_DRAFT:-$(dirname "$0")/open-draft.sh}" "$task" >> "$STATE_DIR/$task.cloud.log" 2>&1 || true
   fi
   await_verdict "$task" "$branch"
+}
+
+# Wait until launch-gate.sh lets this task launch. 0 = it could at once; 1 = it
+# waited, so the head it was to launch is behind main. Waiting here, in the
+# detached watcher, is what covers every caller: the pid file reads as a live
+# verify, so no sweep relaunches the task or wakes a model over it meanwhile.
+await_gate() {
+  local why last="" waited=0
+  while why="$("$GATE" check "$1" 2>/dev/null)"; [ $? -eq 3 ]; do
+    [ "$why" = "$last" ] || echo "held: $why" >> "$STATE_DIR/$1.cloud.log"
+    last="$why"; waited=1
+    sleep "${CLOUD_VERIFY_HOLD_POLL:-300}"
+  done
+  return "$waited"
+}
+
+# Offload again after a hold, in the mode this launch was in: the VM never
+# rebases, so the head has to be put on the main that ended the hold first.
+reoffload() {
+  local task="$1" branch="$2"
+  (
+    export ARCHITECT_CLOUD_LANE=1
+    [ ! -f "$STATE_DIR/$task.cloud.main-repair" ] || export CLOUD_VERIFY_MAIN_REPAIR=1
+    [ ! -f "$STATE_DIR/$task.cloud.resolve" ] || export CLOUD_VERIFY_RESOLVE=1
+    [ ! -f "$STATE_DIR/$task.cloud.wide" ] || export CLOUD_VERIFY_WIDE=1
+    cmd_offload "$task" "$branch" "$WAKE_ISSUE"
+  ) >> "$STATE_DIR/$task.cloud.log" 2>&1 && return 0
+  printf '98\n' > "$STATE_DIR/$task.exit"
+  wake
 }
 
 # The half of `watch` after the launch: poll until the VM publishes a verdict,
@@ -506,6 +578,12 @@ await_verdict() {
       ( cmd_launch "$task" "$branch" ) >> "$STATE_DIR/$task.cloud.log" 2>&1 || { rc=$?; break; }
       continue
     fi
+    if [ "$rc" -eq 93 ]; then
+      # A resumed watcher does not know the branch; its 99 is relaunched, and
+      # that launch is held at the gate.
+      [ -n "$branch" ] || { rc=99; break; }
+      await_gate "$task"; reoffload "$task" "$branch"; return 0
+    fi
     [ "$rc" -eq 75 ] || break
     n=$((n + 1))
     if [ "$n" -ge "$cap" ]; then rc=99; break; fi
@@ -519,6 +597,8 @@ await_verdict() {
   elif [ "$rc" -eq 94 ]; then
     ( accept_superseded "$task" ) >> "$STATE_DIR/$task.cloud.log" 2>&1 || rc=95
   fi
+  # Before the sentinel: landing deletes `<task>.base`.
+  [ "$rc" -ne 0 ] || "$GATE" passed "$task" "$(cat "$STATE_DIR/$task.base" 2>/dev/null)" >> "$STATE_DIR/$task.cloud.log" 2>&1 || true
   printf '%s\n' "$rc" > "$exit_file"
   wake
 }
@@ -875,11 +955,12 @@ sync_onto_main() {
 # changes, origin unreachable, a conflict with main after a resolve verify
 # already came back). Declining is never an error and writes no sentinel.
 #
-# While the lane is on, every verify goes to the cloud: no concurrency bound, no
-# usage gate, and no rejection count that sends a head to the local box. The
-# cloud lane and local builds are exclusive (ARCHITECT_CLOUD_LANE), so a
-# refusal here must never become a local build; do not re-add a gate that
-# answers "run locally" while the lane is on.
+# While the lane is on, every verify goes to the cloud: no concurrency bound, and
+# no rejection count that sends a head to the local box. The cloud lane and local
+# builds are exclusive (ARCHITECT_CLOUD_LANE), so a refusal here must never become
+# a local build; do not re-add a gate that answers "run locally" while the lane is
+# on. A launch that cannot pass yet (limit reached, main red) is still offloaded:
+# its watcher waits at launch-gate.sh, and nothing else has to know.
 cmd_offload() {
   local task="${1:?task id}" branch="${2:?branch}" verify_task="${3:-$1}"
   [ "${ARCHITECT_CLOUD_LANE:-}" = "1" ] || { echo "cloud lane off (ARCHITECT_CLOUD_LANE unset) — run locally"; exit 1; }
@@ -939,8 +1020,10 @@ cmd_offload() {
       rm -f "$STATE_DIR/$task.cloud.$mark"
     fi
   done
+  local why held=""
+  why="$("$GATE" check "$task" 2>/dev/null)"; [ $? -ne 3 ] || held=", held: $why"
   detach "$task" watch "$task" "$branch" "$verify_task"
-  echo "offloaded $task: $(tail -1 "$STATE_DIR/pace.log" 2>/dev/null)"
+  echo "offloaded $task$held"
 }
 
 # Start a watcher that outlives whoever started it. `setsid` alone is not enough:
