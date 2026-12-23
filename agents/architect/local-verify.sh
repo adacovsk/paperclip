@@ -68,6 +68,12 @@ if [ "${ARCHITECT_CLOUD_LANE:-}" = 1 ]; then
 fi
 [ ! -e "$S/$task.exit" ] || { say "a sentinel is already present"; exit 1; }
 ! "$HERE/verify-census.sh" "$task" >/dev/null 2>&1 || { say "a local build is already running"; exit 1; }
+# The chain syncs and builds whatever the branch holds, so commits a cloud
+# acceptance never finished judging come off it first.
+if [ -e "$S/$task.cloud.pending" ]; then
+  out="$(cd "$PAPERCLIP_PROJECT/.paperclip/worktrees/$task" && "${LOCAL_VERIFY_CV:-$HERE/cloud-verify.sh}" settle "$task" 2>&1)" \
+    || { say "${out##*$'\n'}"; exit 1; }
+fi
 
 SEM="${LOCAL_VERIFY_SEM:-$HERE/cargo-sem.sh}"
 CALLBACK="${LOCAL_VERIFY_CALLBACK:-$HERE/sentinel-callback.sh}"
