@@ -260,7 +260,7 @@ for marker in "$S"/*.base-red; do
   # the block it is about to write with nothing that can ever release it.
   case "$status" in
     done|cancelled)
-      rm -f "$S/$task.exit" "$S/$task.cloud.verdict" "$S/$task.cloud.head" "$S/$task.cloud.launched" "$S/$task.requeued-at" "$marker"
+      rm -f "$S/$task.exit" "$S/$task.cloud.verdict" "$S/$task.cloud.head" "$S/$task.cloud.launched" "$S/$task.cloud.pending" "$S/$task.requeued-at" "$marker"
       echo "$task: cleared; $esc is $status — not re-dispatched"; continue ;;
     blocked) ;;
     "")
@@ -288,7 +288,7 @@ for marker in "$S"/*.base-red; do
   # Architect to the tail of `.cloud.log`, where it re-read the old red, wrote
   # a fresh marker on the old base and escalated again, all without a build.
   rm -f "$S/$task.exit" "$S/$task.cloud.verdict" "$S/$task.cloud.head" "$S/$task.cloud.launched" \
-        "$S/$task.cloud.delivered" "$S/$task.cloud.started"
+        "$S/$task.cloud.delivered" "$S/$task.cloud.pending" "$S/$task.cloud.started"
   [ "$esc" != "$task" ] && rm -f "$S/$esc.exit"
   [ -n "$pred" ] && rm -f "$S/$pred.exit"
   # wakeOnDemand fires on an assignee CHANGE, so rewriting the same value does

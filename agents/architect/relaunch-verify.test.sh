@@ -139,5 +139,23 @@ check "  and says why" "$(grep -c 'has no local lane' "$DIR/out")" 1
 check "  with the lane's reason" "$(oprun CV_RC=1 CV_SAYS='lane closed' >/dev/null; grep -c 'refused the offload (lane closed)' "$DIR/out")" 1
 check "an op key with no worktree hands it to a model" "$(bash "$SUT" op-nothing op-nothing launch >/dev/null; echo $?)" 1
 
+# A cloud verdict that was read and never judged. The stub answers each subcommand
+# on its own: RESUME_RC and SETTLE_RC, and 0 for the rest.
+printf '#!/bin/sh\necho "$1" >> %s\ncase "$1" in resume) exit ${RESUME_RC:-0};; settle) echo "never accepted"; exit ${SETTLE_RC:-0};; esac\n' "$CALLS" > "$DIR/cv"
+called() { tr '\n' ' ' < "$CALLS"; }
+rm -f "$S"/T-1.*; git -C "$PAPERCLIP_PROJECT" worktree add -q -f "$WT" task/T-1 2>/dev/null
+(cd "$WT" && git checkout -q -B task/T-1 origin/main && echo again > again.txt && git add again.txt && git commit -qm again)
+echo ref > "$S/T-1.cloud.pending"
+check "launch over an unjudged verdict judges it" "$(run launch)" 0
+check "  without a new build" "$(called)" "resume "
+check "launch builds when it cannot be judged" "$(RESUME_RC=4 run launch)" 0
+check "  once the branch is settled" "$(called)" "resume settle offload "
+advance base.txt; TIP="$(git -C "$WT" rev-parse HEAD)"
+check "unaccepted commits on the branch hand it to a model" "$(RESUME_RC=4 SETTLE_RC=1 run launch)" 1
+check "  saying why" "$(grep -c 'never accepted' "$DIR/out")" 1
+check "  before main is merged on top" "$(git -C "$WT" rev-parse HEAD)" "$TIP"
+echo 99 > "$S/T-1.exit"
+check "a retry settles, and never judges" "$(run retry >/dev/null; called)" "settle offload "
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -82,6 +82,8 @@ verdict SUPERSEDED; "$CV" poll AA-1 >/dev/null 2>&1; check "SUPERSEDED -> 94" "$
 printf 'CLOUD-VERIFY-V1\ntask: AA-1\n' > "$DIR/body.txt"
 "$CV" poll AA-1 >/dev/null 2>&1;               check "garbage -> 99" "$?" 99
 
+check "a read verdict is pending until judged" "$(cat "$CLOUD_VERIFY_DIR/AA-1.cloud.pending")" "$REF"
+
 echo "timing:"
 verdict PASS
 make_git ""                                      # no verdict pushed yet
@@ -154,6 +156,14 @@ resume_case "" "" ""
 check "session unreadable -> resumed, not retired" "$rc" 0
 resume_case "refs/heads/cloud-verify/AA-5/old111" "" running
 check "delivered marker for another head -> resumed" "$rc" 0
+# Read and never judged: judged from this box's copy, delivered or not.
+resume_case "$R5" "" completed
+seed_state AA-5 "$R5" "$NOW"; rm -f "$DIR/detached"
+printf '%s\n' "$R5" | tee "$CLOUD_VERIFY_DIR/AA-5.cloud.delivered" > "$CLOUD_VERIFY_DIR/AA-5.cloud.pending"
+echo "result: PASS" > "$CLOUD_VERIFY_DIR/AA-5.cloud.verdict"
+"$CV" resume AA-5 AA-6 >/dev/null 2>&1; rc=$?; sleep 0.2
+check "read but never judged -> resumed"          "$rc" 0
+check "  ...as a judging, not a watch"            "$(cat "$DIR/detached" 2>/dev/null | grep -c "rejudge AA-5 AA-6")" 1
 rm -f "$CLOUD_VERIFY_DIR"/AA-5.* "$BIN/systemd-run" "$BIN/setsid" "$BIN/session"
 export CLOUD_SESSION="$BIN/session-default"
 
@@ -548,6 +558,81 @@ printf 'reseeded\n' >> "$R/src/b.rs"
 check "guard failure with unrelated dirt -> rejected" "$?" 1
 check "rollback keeps unrelated edit" "$(tail -1 "$R/src/b.rs")" reseeded
 check "rollback returns to launched head" "$(g rev-parse HEAD)" "$LEASE"
+
+echo "an acceptance whose watcher died:"
+S="$CLOUD_VERIFY_DIR"
+in_wt() { ( cd "$R" && PATH="$REALPATH" CLOUD_VERIFY_PIXI_BIN="$PIXI" "$CV" "$@" 2>&1 ); }
+# interrupted <task>: verdict read, worktree fast-forwarded to the VM's commits,
+# nothing after that. PENDING_REF is what `poll` leaves; WORK the unjudged head.
+interrupted() {
+  setup "$1"; commit src/a.rs "fn fixed() {}" fix; WORK="$(g rev-parse HEAD)"; publish "$1"
+  cp "$S/$1.cloud.ref" "$S/$1.cloud.pending"; rm -f "$S/$1.cloud.head" "$S/$1.exit"
+  g merge -q --ff-only "$WORK"
+}
+interrupted AA-60
+in_wt settle AA-60 >/dev/null;                  check "settle puts unjudged work back -> 0" "$?" 0
+check "  ...worktree on the launched head" "$(g rev-parse HEAD)" "$LEASE"
+
+interrupted AA-61; printf 'reseeded\n' >> "$R/src/b.rs"
+in_wt settle AA-61 >/dev/null;                  check "settle keeps an unrelated edit" "$(tail -1 "$R/src/b.rs")" reseeded
+
+interrupted AA-62; commit src/a.rs "fn later() {}" later; TIP="$(g rev-parse HEAD)"
+in_wt settle AA-62 >/dev/null;                  check "later commits on unjudged work -> refused" "$?" 1
+check "  ...and left alone" "$(g rev-parse HEAD)" "$TIP"
+out="$(ARCHITECT_CLOUD_LANE=1 in_wt offload AA-62 task/AA-62)"; check "  ...and never offloaded" "$?" 1
+check "  ...for that reason" "$(grep -c 'never accepted' <<< "$out")" 1
+
+interrupted AA-63; printf '%s\n' "$WORK" > "$S/AA-63.cloud.head"
+in_wt settle AA-63 >/dev/null;                  check "accepted work is not put back" "$(g rev-parse HEAD)" "$WORK"
+
+interrupted AA-64; echo 0 > "$S/AA-64.exit"
+in_wt settle AA-64 >/dev/null;                  check "a sentinel means it was judged" "$(g rev-parse HEAD)" "$WORK"
+check "  ...so the marker goes" "$([ -e "$S/AA-64.cloud.pending" ] && echo yes || echo no)" no
+
+# The live watcher is the one doing the judging; nothing moves under it.
+interrupted AA-65; bash -c 'exec -a cloud-verify sleep 30' & LIVE=$!; sleep 0.2
+echo "$LIVE" > "$S/AA-65.pid"
+in_wt settle AA-65 >/dev/null;                  check "a live watcher -> refused" "$?" 1
+check "  ...worktree untouched" "$(g rev-parse HEAD)" "$WORK"
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+
+echo "judging it again:"
+CALLBACKS="$DIR/callbacks"; : > "$CALLBACKS"
+interrupted AA-66
+in_wt rejudge AA-66 >/dev/null
+check "the guard suite's pass is a green sentinel" "$(cat "$S/AA-66.exit" 2>/dev/null)" 0
+check "  ...with the work in the worktree" "$(g rev-parse HEAD)" "$WORK"
+check "  ...recorded as accepted" "$(cat "$S/AA-66.cloud.head" 2>/dev/null)" "$WORK"
+check "  ...and nothing pending" "$([ -e "$S/AA-66.cloud.pending" ] && echo yes || echo no)" no
+
+interrupted AA-67
+PIXI_RC=1 in_wt rejudge AA-67 >/dev/null
+check "the guard suite's failure is a rejection" "$(cat "$S/AA-67.exit" 2>/dev/null)" 95
+check "  ...with the worktree on the launched head" "$(g rev-parse HEAD)" "$LEASE"
+
+interrupted AA-68; printf '%s\n' "$WORK" > "$S/AA-68.cloud.head"
+PIXI_RC=1 in_wt rejudge AA-68 >/dev/null
+check "accepted before the kill -> green without a second suite" "$(cat "$S/AA-68.exit" 2>/dev/null)" 0
+
+interrupted AA-69; g reset -q --keep "$LEASE"
+printf 'CLOUD-VERIFY-V2\nresult: FAIL\n' > "$S/AA-69.cloud.verdict"
+in_wt rejudge AA-69 >/dev/null;                 check "a FAIL verdict stays a FAIL" "$(cat "$S/AA-69.exit" 2>/dev/null)" 1
+
+# Killed after the resolved branch was pushed: origin already has the work, and
+# the lease this box pushes with is the head from before it.
+interrupted AA-70; : > "$S/AA-70.cloud.resolve"
+g checkout -q --detach main; commit docs/x.md x main-moved; g branch -qf main HEAD; ONTO="$(g rev-parse HEAD)"
+g cherry-pick "$LEASE" >/dev/null 2>&1; WORK="$(g rev-parse HEAD)"
+g update-ref -d "$(cat "$S/AA-70.cloud.ref")"; g -c user.name=t -c user.email=t@t commit -q --allow-empty -m V
+g update-ref "$(cat "$S/AA-70.cloud.ref")" HEAD; g checkout -qf task/AA-70; g reset -q --hard "$WORK"
+rm -rf "$DIR/origin70.git"; PATH="$REALPATH" git init -q --bare "$DIR/origin70.git"
+g remote add origin "$DIR/origin70.git" 2>/dev/null || g remote set-url origin "$DIR/origin70.git"
+g push -q origin main "$WORK:refs/heads/task/AA-70"; g fetch -q origin
+printf 'CLOUD-VERIFY-V2\nresult: PASS\nrebased-onto: %s\n' "$ONTO" > "$S/AA-70.cloud.verdict"
+in_wt rejudge AA-70 >/dev/null
+check "a resolve killed after its push is accepted" "$(cat "$S/AA-70.exit" 2>/dev/null)" 0
+check "  ...with its new base recorded" "$(cat "$S/AA-70.base")" "$ONTO"
+check "  ...and the resolve mark spent" "$([ -e "$S/AA-70.cloud.resolve" ] && echo yes || echo no)" no
 
 echo "out-of-scope fixes the task's own diff caused:"
 # The task adds a variant; the exhaustive match in src/b.rs, outside the task,

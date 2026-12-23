@@ -83,6 +83,14 @@ check "the cloud lane on -> offloaded, nothing built here" "$(rm -f "$S"/T-1.*; 
 cv offload T-1 task/T-1 V-2 in $WT"
 launch >/dev/null; settle
 check "a sentinel already present -> 1" "$(bash "$SUT" T-1 V-2 >/dev/null 2>&1; echo $?)" 1
+# launch() clears the state directory, so these two start the script themselves.
+printf '#!/bin/sh\necho "cv $* in $(basename "$PWD")" >> %s\necho "never accepted"\nexit ${SETTLE_RC:-0}\n' "$DIR/calls" > "$DIR/cv"; chmod +x "$DIR/cv"
+unjudged() { rm -f "$S"/T-1.* "$S"/V-2.*; : > "$DIR/calls"; echo ref > "$S/T-1.cloud.pending"; LOCAL_VERIFY_CV="$DIR/cv" bash "$SUT" T-1 V-2 > "$DIR/out" 2>&1; echo $?; }
+check "unaccepted cloud commits on the branch -> not built" "$(SETTLE_RC=1 unjudged)" 1
+check "  saying why" "$(grep -c 'never accepted' "$DIR/out")" 1
+r=$(unjudged); settle
+check "a settled branch is built" "$r $(cat "$S/T-1.exit")" "0 0"
+check "  settled in its worktree first" "$(head -1 "$DIR/calls")" "cv settle T-1 in T-1"
 check "an id that is not one -> 1" "$(bash "$SUT" 'T-1;rm' V-2 >/dev/null 2>&1; echo $?)" 1
 check "an unknown option -> 1" "$(rm -f "$S"/T-1.*; bash "$SUT" T-1 V-2 --fast >/dev/null 2>&1; echo $?)" 1
 rm -rf "$WT"; git worktree prune

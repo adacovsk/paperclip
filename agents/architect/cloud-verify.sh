@@ -25,6 +25,15 @@
 # publishes the rewritten branch.
 # The operator's merge remains the final gate.
 #
+# AN INTERRUPTED ACCEPTANCE IS NOT AN ACCEPTANCE. The guard suite needs the VM's
+# commits in the worktree, so between the fast-forward and the suite's answer the
+# task branch holds commits this box has not judged. A watcher killed there rolls
+# nothing back. `<task>.cloud.pending` names the verdict ref from the moment it is
+# read until its sentinel is written, and every way back in goes through it:
+# `resume` judges that verdict again (nothing has to be rebuilt), and any other
+# launch first puts the worktree back on the launched head (`settle`), so commits
+# nobody accepted are never published as the next launched head.
+#
 # WHY GITHUB AND NOT THE PAPERCLIP API. A cloud VM cannot reach localhost:3100 —
 # Paperclip runs in Local Trusted Mode and exposing it publicly to carry a single
 # pass/fail verdict is a permanent attack surface bought for an occasional
@@ -128,6 +137,8 @@ RESOLVE_EFFORT="${CLOUD_VERIFY_RESOLVE_EFFORT:-$EFFORT}"
 START_RETRIES="${CLOUD_VERIFY_START_RETRIES:-3}"
 START_BACKOFF="${CLOUD_VERIFY_START_BACKOFF:-300}"
 LAUNCH_SPACING="${CLOUD_VERIFY_LAUNCH_SPACING:-90}"
+
+. "$(dirname "$0")/branch-of.sh"
 
 die() { printf 'cloud-verify: %s\n' "$*" >&2; exit "${2:-96}"; }
 
@@ -465,6 +476,11 @@ cmd_poll() {
   # The verdict IS the commit message; the commit is empty and carries no tree.
   body="$(git log -1 --format=%B "$ref" 2>/dev/null)" || die "cannot read $ref" 99
 
+  # Before the delete below: from there on this box holds the only copy, and a
+  # watcher that dies must leave enough behind for `resume` to judge it.
+  printf '%s\n' "$body" > "$STATE_DIR/$task.cloud.verdict"
+  printf '%s\n' "$ref" > "$STATE_DIR/$task.cloud.pending"
+
   # Delete the remote verdict branch now that it is read locally, so these do not
   # accumulate under refs/heads/. Guarded on the prefix: this deletes a remote
   # branch, and a bug here that reached task/* or main would be unrecoverable.
@@ -475,15 +491,18 @@ cmd_poll() {
   # The remote ref is gone from here on, so this launch can never answer again.
   # `resume` reads this to refuse waiting on it.
   printf '%s\n' "$ref" > "$STATE_DIR/$task.cloud.delivered"
-  printf '%s\n' "$body" > "$STATE_DIR/$task.cloud.verdict"
   printf '%s\n' "$body"
-  case "$(field "$body" result)" in
-    PASS)  exit 0  ;;
-    FAIL)  exit 1  ;;
-    SUPERSEDED) exit 94 ;;
-    STALE) exit 98 ;;
-    INCONCLUSIVE) exit 99 ;;
-    *)     exit 99 ;;
+  verdict_code "$body"; exit $?
+}
+
+# The exit code a verdict stands for (see the table at the top).
+verdict_code() {
+  case "$(field "$1" result)" in
+    PASS)  return 0  ;;
+    FAIL)  return 1  ;;
+    SUPERSEDED) return 94 ;;
+    STALE) return 98 ;;
+    *)     return 99 ;;
   esac
 }
 
@@ -566,7 +585,6 @@ reoffload() {
 # can finish a launch whose watcher died without starting a second VM.
 await_verdict() {
   local task="${1:?task id}" branch="${2:-}" rc starts=0 sid
-  local exit_file="$STATE_DIR/$task.exit"
   echo $$ > "$STATE_DIR/$task.pid"
 
   # Iteration cap as well as the wall-clock DEADLINE poll enforces. The two guard
@@ -605,6 +623,13 @@ await_verdict() {
     if [ "$n" -ge "$cap" ]; then rc=99; break; fi
     sleep "${CLOUD_VERIFY_POLL:-60}"
   done
+  judge_verdict "$task" "$rc"
+}
+
+# Judge a verdict that has been read, write its sentinel and wake. Separate so
+# `rejudge` can finish a verdict whose watcher died between the two.
+judge_verdict() {
+  local task="$1" rc="$2" exit_file="$STATE_DIR/$1.exit"
   # The verdict is a claim; the commits are untrusted input. Nothing downstream —
   # the Architect's Landing or the Coordinator's sweep — sees a green sentinel
   # until this box has accepted them.
@@ -616,6 +641,7 @@ await_verdict() {
   # Before the sentinel: landing deletes `<task>.base`.
   [ "$rc" -ne 0 ] || "$GATE" passed "$task" "$(cat "$STATE_DIR/$task.base" 2>/dev/null)" >> "$STATE_DIR/$task.cloud.log" 2>&1 || true
   printf '%s\n' "$rc" > "$exit_file"
+  rm -f "$STATE_DIR/$task.cloud.pending"
   wake
 }
 
@@ -750,10 +776,18 @@ accept_cloud_work() {
   [ -f "$STATE_DIR/$TASK.cloud.resolve" ] && resolve=1
 
   git diff --quiet "$work" "$ref" || reject "verdict commit carries file changes"
-  [ "$(git rev-parse HEAD)" = "$lease" ] || reject "worktree moved since launch"
-
   local task_files body why repair=0
   body="$(cat "$STATE_DIR/$TASK.cloud.verdict" 2>/dev/null)"
+  # Accepted, and killed before the sentinel: only the bookkeeping is left.
+  if accepted "$TASK" "$work"; then
+    record_accepted "$work" "$resolve" "$body"
+    echo "accepted before the interruption: worktree at $work"
+    return 0
+  fi
+  # An acceptance killed mid-suite left the worktree on the work it was judging.
+  rewind_unaccepted "$lease" "$work" || reject "the worktree holds the unjudged cloud work and cannot be put back"
+  [ "$(git rev-parse HEAD)" = "$lease" ] || reject "worktree moved since launch"
+
   if [ "$resolve" = 1 ]; then
     onto="$(field "$body" rebased-onto)"
     [ -n "$onto" ] && git cat-file -e "$onto^{commit}" 2>/dev/null \
@@ -895,7 +929,19 @@ accept_cloud_work() {
       git reset -q --keep "$lease"
       reject "push of the resolved $branch refused (moved on origin since launch)"
     fi
-    printf '%s\n' "$onto" > "$STATE_DIR/$TASK.base"
+  fi
+
+  record_accepted "$work" "$resolve" "$body"
+  echo "accepted: worktree at $work ($(git rev-list --count "$from..$work") commit(s) over $from)"
+}
+
+# Write down that $1 was accepted. Repeatable, since a watcher can die between
+# any two of these; `.cloud.head` goes first because it is what says so.
+record_accepted() {
+  local work="$1" resolve="$2" body="$3"
+  printf '%s\n' "$work" > "$STATE_DIR/$TASK.cloud.head"
+  if [ "$resolve" = 1 ]; then
+    field "$body" rebased-onto > "$STATE_DIR/$TASK.base"
     # A passed resolve is spent, not tried. The mark is what land.sh and
     # relaunch-verify.sh read as "a resolve already came back", and they refuse a
     # second one: a guard against a conflict no resolve can settle. Left on after
@@ -904,10 +950,52 @@ accept_cloud_work() {
     # an operator to delete the mark. A failed resolve returns above and keeps it.
     [ "$(field "$body" result)" = PASS ] && rm -f "$STATE_DIR/$TASK.cloud.resolve"
   fi
-
-  printf '%s\n' "$work" > "$STATE_DIR/$TASK.cloud.head"
   rm -f "$STATE_DIR/$TASK.cloud.prior-rejection"
-  echo "accepted: worktree at $work ($(git rev-list --count "$from..$work") commit(s) over $from)"
+}
+
+# Whether this box accepted $2 for task $1 and the worktree still holds it.
+accepted() {
+  [ "$(cat "$STATE_DIR/$1.cloud.head" 2>/dev/null)" = "$2" ] \
+    && git merge-base --is-ancestor "$2" HEAD 2>/dev/null
+}
+
+# Put a worktree sitting exactly on unjudged cloud work $2 back on the launched
+# head $1. Edits to files that work does not change survive, as in a rejection.
+rewind_unaccepted() {
+  [ "$1" != "$2" ] && [ "$(git rev-parse HEAD)" = "$2" ] || return 0
+  git reset -q --keep "$1" || return 1
+  echo "put back on the launched head $1: the acceptance of $2 never finished"
+}
+
+# Whether task $1's watcher is alive. This process does not count: the watcher
+# itself offloads again after a hold.
+watcher_alive() {
+  local pid
+  pid="$(cat "$STATE_DIR/$1.pid" 2>/dev/null)"
+  [ -n "$pid" ] && [ "$pid" != "$$" ] && grep -q cloud-verify "/proc/$pid/cmdline" 2>/dev/null
+}
+
+# Every path that syncs, builds or publishes the worktree calls this first. 0 =
+# it holds no unjudged cloud commits (any longer); 1 = it may, and the last line
+# says why. Only a worktree sitting exactly on that work is put back: with later
+# commits on top there is nothing to reset to without losing them, and the base
+# the next acceptance measures from would hide the unjudged ones for good.
+cmd_settle() {
+  local task="${1:?task id}" ref lease work
+  ref="$(cat "$STATE_DIR/$task.cloud.pending" 2>/dev/null)"
+  [ -n "$ref" ] || return 0
+  if watcher_alive "$task"; then echo "the verdict of $task is being judged"; return 1; fi
+  # A sentinel ends the judging: accepted work is recorded, refused work is gone.
+  [ ! -f "$STATE_DIR/$task.exit" ] || { rm -f "$STATE_DIR/$task.cloud.pending"; return 0; }
+  lease="$(cat "$STATE_DIR/$task.cloud.launched-head" 2>/dev/null)"
+  if [ -z "$lease" ] || ! work="$(git rev-parse --verify -q "$ref^")"; then
+    echo "an acceptance of $task was interrupted and its launch state is gone"; return 1
+  fi
+  [ "$work" != "$lease" ] && ! accepted "$task" "$work" || return 0
+  rewind_unaccepted "$lease" "$work" || { echo "cannot put the worktree back on the launched head $lease"; return 1; }
+  if git merge-base --is-ancestor "$work" HEAD 2>/dev/null; then
+    echo "the branch holds cloud commits up to $work that were never accepted"; return 1
+  fi
 }
 
 # SUPERSEDED. A resolve verify that finds main already doing the task's work
@@ -980,6 +1068,7 @@ sync_onto_main() {
 cmd_offload() {
   local task="${1:?task id}" branch="${2:?branch}" verify_task="${3:-$1}"
   [ "${ARCHITECT_CLOUD_LANE:-}" = "1" ] || { echo "cloud lane off (ARCHITECT_CLOUD_LANE unset) — run locally"; exit 1; }
+  cmd_settle "$task" || exit 1
   # A rejection at this head goes back to the cloud told why it was discarded:
   # most rejections are a guard the VM skipped or an undeclared edit, which a
   # session that knows the reason avoids. A later head starts clean.
@@ -1024,7 +1113,8 @@ cmd_offload() {
   # baseline that makes the next offload refuse as uncommitted. The push is only
   # the VM's input; the VM runs the suite and acceptance re-runs it on this box.
   git push -q --no-verify --force-with-lease -u origin "HEAD:$branch" || { echo "push of $branch failed"; exit 1; }
-  rm -f "$STATE_DIR/$task.exit" "$STATE_DIR/$task.cloud.head" "$STATE_DIR/$task.cloud.verdict" "$STATE_DIR/$task.base-red" "$STATE_DIR/$task.superseded"
+  rm -f "$STATE_DIR/$task.exit" "$STATE_DIR/$task.cloud.head" "$STATE_DIR/$task.cloud.verdict" "$STATE_DIR/$task.base-red" "$STATE_DIR/$task.superseded" \
+    "$STATE_DIR/$task.cloud.pending"
   # Recorded as a file, not passed as env: the watcher runs in a transient scope
   # that does not inherit the caller's environment.
   local mode var mark
@@ -1064,7 +1154,10 @@ detach() {
 # building or has already published, and `rewatch` reads the same ref it would.
 # Run from the task's worktree, like `offload`.
 #
-# A launch whose verdict was already read is NOT resumable, and exits 4 so the
+# A verdict that was read but never judged (`.cloud.pending`) is judged now, from
+# the copy on this box: the build is finished, and only the acceptance was lost.
+#
+# A launch whose verdict was already judged is NOT resumable, and exits 4 so the
 # caller offloads afresh. Poll deletes the remote ref on reading it, so a rewatch
 # of a delivered launch waits out the whole deadline for a ref that cannot
 # reappear, then reports 99 — and two 99s escalate a task whose build finished.
@@ -1077,17 +1170,22 @@ detach() {
 # many times an hour; restarting every verify it overtakes would mean none ever
 # finish. Landing's freshness gate re-verifies a stale green when it matters.
 cmd_resume() {
-  local task="${1:?task id}" verify_task="${2:-$1}" pid ref
+  local task="${1:?task id}" verify_task="${2:-$1}" ref
   [ -f "$STATE_DIR/$task.cloud.launched" ] || { echo "no cloud launch recorded for $task"; exit 1; }
   [ ! -f "$STATE_DIR/$task.exit" ] || { echo "$task already has a sentinel ($(cat "$STATE_DIR/$task.exit"))"; exit 1; }
-  pid="$(cat "$STATE_DIR/$task.pid" 2>/dev/null)"
-  if [ -n "$pid" ] && grep -q cloud-verify "/proc/$pid/cmdline" 2>/dev/null; then
-    echo "watcher for $task is alive (pid $pid)"; exit 1
+  if watcher_alive "$task"; then
+    echo "watcher for $task is alive (pid $(cat "$STATE_DIR/$task.pid"))"; exit 1
   fi
-  [ "$(git branch --show-current)" = "task/$task" ] || { echo "not in task/$task's worktree"; exit 1; }
+  [ "$(git branch --show-current)" = "$(key_branch "$task")" ] || { echo "not in $(key_branch "$task")'s worktree"; exit 1; }
   ref="$(cat "$STATE_DIR/$task.cloud.ref" 2>/dev/null)"
+  if [ -n "$ref" ] && [ "$(cat "$STATE_DIR/$task.cloud.pending" 2>/dev/null)" = "$ref" ] \
+     && [ -s "$STATE_DIR/$task.cloud.verdict" ] && git rev-parse --verify -q "$ref^" >/dev/null; then
+    detach "$task" rejudge "$task" "$verify_task"
+    echo "resumed $task: judging the verdict its watcher had read"
+    return 0
+  fi
   if [ -n "$ref" ] && [ "$(cat "$STATE_DIR/$task.cloud.delivered" 2>/dev/null)" = "$ref" ]; then
-    retire_launch "$task" "its verdict was already read"
+    retire_launch "$task" "its verdict was already judged"
   fi
   # State written before `.cloud.delivered` existed: a finished session with no
   # ref on origin has nothing left to publish either.
@@ -1132,6 +1230,14 @@ cmd_rewatch() {
   await_verdict "$task"
 }
 
+cmd_rejudge() {
+  local task="${1:?task id}" rc
+  WAKE_ISSUE="${2:-$task}"
+  echo $$ > "$STATE_DIR/$task.pid"
+  verdict_code "$(cat "$STATE_DIR/$task.cloud.verdict" 2>/dev/null)"; rc=$?
+  judge_verdict "$task" "$rc"
+}
+
 # Mirrors the local wrapper's callback so a verdict does not wait for the next
 # scheduled wake. Both go through sentinel-callback.sh, which wakes the
 # Dispatcher's sentinel step; it wakes the Architect, naming the Verify task,
@@ -1149,5 +1255,7 @@ case "${1:-}" in
   accept-superseded) shift; accept_superseded "$@" ;;
   resume)  shift; cmd_resume "$@" ;;
   rewatch) shift; cmd_rewatch "$@" ;;
-  *) printf 'usage: %s offload <task-id> <branch> [verify-task-id] | launch <task-id> <branch> | poll <task-id> | watch <task-id> <branch> | resume <task-id> [verify-task-id]\n' "${0##*/}" >&2; exit 2 ;;
+  rejudge) shift; cmd_rejudge "$@" ;;
+  settle)  shift; cmd_settle "$@" ;;
+  *) printf 'usage: %s offload <task-id> <branch> [verify-task-id] | launch <task-id> <branch> | poll <task-id> | watch <task-id> <branch> | resume <task-id> [verify-task-id] | settle <task-id>\n' "${0##*/}" >&2; exit 2 ;;
 esac

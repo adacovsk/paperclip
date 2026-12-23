@@ -53,6 +53,15 @@ branch="$(key_branch "$task")"
 wt="$(key_worktree "$task")"
 cd "${wt:-/nonexistent}" 2>/dev/null || { say "no worktree"; exit 1; }
 [ "$(git branch --show-current)" = "$branch" ] || { say "worktree is not on $branch"; exit 1; }
+# A verdict that was read and never judged. A first launch finishes that instead
+# of building again; every mode has to have the unjudged cloud commits off the
+# branch before the sync below merges main on top of them.
+if [ -e "$S/$task.cloud.pending" ]; then
+  if [ "$mode" = launch ] && "$CV" resume "$task" "$verify" >/dev/null 2>&1; then
+    say "its cloud verdict was read and never judged; judging it now"; exit 0
+  fi
+  out="$("$CV" settle "$task" 2>&1)" || { say "${out##*$'\n'}"; exit 1; }
+fi
 # A dirty tree is an Architect's unfinished fix: offloading would publish the
 # committed head without it, and the sync below would refuse anyway.
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { say "uncommitted changes in the worktree"; exit 1; }
