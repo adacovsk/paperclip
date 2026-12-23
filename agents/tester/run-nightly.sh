@@ -49,9 +49,9 @@ SEM="$HERE/../architect/cargo-sem.sh"
 #: cargo-sem.sh's slot count is derived from. `--timings` makes the test build
 #: report its time per compile unit; it changes no artifact and no verdict.
 STAGES=(
-  "clippy-default||cargo clippy --all-targets -- -D warnings -A dead-code -A unused-imports"
+  "clippy-default||cargo clippy --all-targets -- -D warnings -A dead-code"
   "test|CARGO_SEM_CGU_DIV=2|cargo test --tests --no-fail-fast --timings"
-  "clippy-no-default-features||cargo clippy --no-default-features --all-targets -- -D warnings -A dead-code -A unused-imports"
+  "clippy-no-default-features||cargo clippy --no-default-features --all-targets -- -D warnings -A dead-code"
 )
 #: The headless runs, `name|game arguments`; filled once the checkout exists.
 HEADLESS=()

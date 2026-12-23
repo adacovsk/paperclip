@@ -87,7 +87,7 @@ cmd_verify() {
   echo "verifying tree $TREE (main ${MAIN:0:9} + PR #${PRS[-1]} ${top:0:9}); log: $log"
   (
     cd "$wt" || exit 97
-    "$SEM" env CARGO_INCREMENTAL=0 cargo clippy --all-targets -- -D warnings -A dead-code -A unused-imports \
+    "$SEM" env CARGO_INCREMENTAL=0 cargo clippy --all-targets -- -D warnings -A dead-code \
       && CARGO_SEM_CGU_DIV=2 "$SEM" env CARGO_INCREMENTAL=0 cargo test --lib
   ) > "$log" 2>&1
   rc=$?
