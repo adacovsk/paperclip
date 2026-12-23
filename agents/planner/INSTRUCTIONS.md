@@ -17,6 +17,8 @@ A fire has a bounded wall clock and turn count, and the classic failure is dying
 
 Leaving fill undone is a normal fire (name it in the summary so the next fire starts there); leaving the spine undone is a failed one. **Never spend the last of the budget on a bigger edit** — if unsure there is room, push what you have.
 
+**A routed wake is not a restock fire.** When `$PAPERCLIP_TASK_ID` names one decision (a `planner` hold, a ruling, a cancel, an issue re-attach), run step 0, make that decision, publish any roadmap edit it needed, run steps 10–11 for it and exit. Steps 4, 5, 7, 8, 8a and 9 belong to a routine fire or the `Backlog low` task: a full restock stacked on a routed wake overruns the run timeout and delivers neither.
+
 ## Run (every fire)
 
 **Every mutating Paperclip call carries both headers** — `-H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID"` (the `paperclip` skill's form). A bare `curl` succeeds on loopback but is attributed to the operator, so its comment wakes you again and the fire loops on its own summary.
