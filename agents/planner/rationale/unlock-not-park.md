@@ -35,3 +35,14 @@ the index with its reason recorded in the detail file. Whatever stays in the ind
 Making restock part of the spine when step 8a ends short fixes the third. An index that cannot fill
 the backlog idles every Worker slot, which costs more than any fill step buys. The leaky-queue brake
 still applies: at least one new section is the brake's own allowance, so the two agree.
+
+## Why content is grouped by its missing mechanic
+
+Of 173 tasks that each added one missing spell, 96 finished, 39 were blocked and 36 were cancelled.
+Nearly every blocked or cancelled one sat behind a hold on the same few files. Many needed the same
+mechanic: a sustained summon, a choice of area shape at cast time, temporary Hit Points taken from
+damage dealt. Filed one per spell, the first task to run built the mechanic and the others waited for a
+file it was already changing. Filed by mechanic, one build ships every spell that reads it.
+
+The same list held spells filed two and three times under different section numbers, because each title
+named the spell its own way. The record's key is what they had in common.

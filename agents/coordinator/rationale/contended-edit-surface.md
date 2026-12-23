@@ -43,3 +43,28 @@ later than sequential work is the pile-up: three or more branches rewriting one 
 single landing breaks all of them. Holding at two stops the pile-up without idling the pipeline
 behind every single overlap. Same-shaped work is still one chain whatever the count.
 
+
+## Why a file a branch adds has no writers
+
+The hold is on a file two branches rewrite. A branch that adds a file rewrites nothing, and no other
+branch holds that file. Counted as a write, each addition also made its branch a writer of the
+directory, so a data directory with one file per record held its third new record behind the first
+two, though no two of them share a file. Two branches adding the same path are a duplicate task, which
+the claims check stops earlier. A rename still counts for the path it takes away.
+
+## Registry files
+
+Some files are long lists of independent definitions, such as an enum with one variant per rule.
+Nearly every feature adds an entry, and the entries land all over the file. In one measured stretch,
+40 merges touched a file of about 5,000 lines, spread all over it, while up to twenty tasks waited
+on "live writers" of it.
+
+The case for holding at two does not apply there. It rests on branches rewriting one region, where each
+landing breaks the rest. Additions far apart merge cleanly, and the pair that does meet is a one-path
+conflict, which the clean-merge gate already gives to a Worker rebase.
+
+The project lists these files in `scripts/registry_files.txt`, one path per line, and the hold and the
+Planner's count both skip them. A file belongs there when it is on nearly every feature's path and its
+edits land apart. A file that is merely busy does not: that one is contended, and the hold or a split is
+the answer. A split of a registry file still waits for the branches editing it, because a split
+rewrites all of it.
