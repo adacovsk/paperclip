@@ -15,7 +15,8 @@ on evidence a script can read:
   split                  a file split while too many unlanded branches edit that file
                          -> hold until the oldest of them merges
   contention             a path at `writer_threshold` in-flight writers -> hold until
-                         one of them opens its PR
+                         one of them opens its PR; a file a branch adds and the
+                         project's registry files have no writers
 
 Then the Coordinator's write order: allocate and verify the worktree, PATCH the
 `worktree:` line and status, and set the Worker assignee last, because the
@@ -45,6 +46,10 @@ SPLIT_MAX_UNLANDED = int(os.environ.get("DISPATCHER_SPLIT_MAX_UNLANDED", 2))
 #: are the ones promotion owes first.
 MAX_EXAMINED = int(os.environ.get("DISPATCHER_PROMOTE_EXAMINED", 40))
 
+#: The project's list of registry files, one path per line, `#` for comments. A
+#: branch editing one is not a live writer of it (see `registry_files`).
+REGISTRY_LIST = "scripts/registry_files.txt"
+
 _TICK = re.compile(r"`([^`\n]+)`")
 _BRACE = re.compile(r"([^{}]*)\{([^{}]+)\}([^{}]*)")
 _PATH_EXT = re.compile(r"\.(rs|json|txt|py|toml|md|sh|ron|png)$")
@@ -72,7 +77,7 @@ class Verdict:
 class Board:
     """What a candidate is measured against, read once per sweep."""
 
-    #: path -> identifiers of in-flight parents whose branch changes it
+    #: path -> identifiers of in-flight parents whose branch changes it, registry files left out
     in_flight: dict[str, set[str]] = field(default_factory=dict)
     #: parents still being written: a live Worker, Reviewer or Architect stage, no open PR.
     #: A parent parked on a conflict or a merge is waiting, not writing.
@@ -82,6 +87,8 @@ class Board:
     #: Removes: keys of live, not-done tasks -> their identifiers
     live_keys: dict[str, set[str]] = field(default_factory=dict)
     roadmap: str = ""
+    #: `registry_files`: no number of writers holds a task on one of these
+    registries: set[str] = field(default_factory=set)
     writer_threshold: int = 2
 
 
@@ -229,16 +236,39 @@ def git(cwd: Path, *args: str) -> str:
 
 
 def branch_files(wt: Path) -> set[str]:
-    """Files a worktree's branch changes, committed (three dots) and uncommitted."""
+    """Files on main that a worktree's branch changes, committed (three dots) and uncommitted.
+
+    A file the branch adds is left out: nobody else is editing it, so counting it
+    made every branch that adds a record to a one-file-per-record directory a
+    writer of that directory. Two branches adding the same path is the duplicate
+    section-claims.py catches. Renames are read as a delete and an add, so the old
+    path still counts and the new one does not.
+    """
+    changed = ("diff", "--name-only", "--no-renames", "--diff-filter=a")
     try:
-        return set((git(wt, "diff", "--name-only", "origin/main...HEAD")
-                    + git(wt, "diff", "--name-only", "HEAD")).split())
+        return set((git(wt, *changed, "origin/main...HEAD") + git(wt, *changed, "HEAD")).splitlines())
     except subprocess.SubprocessError:
         return set()
 
 
+def registry_files(project: Path) -> set[str]:
+    """Files the project lists as registries: long, append-anywhere definitions.
+
+    Two branches adding entries to one rarely touch the same lines, so holding a
+    third behind them waits for nothing, and a conflict that does occur is the
+    clean-merge gate's. The list lives in the project, whose files it names; none
+    there means no exemption. Rationale: contended-edit-surface.md, §Registry files.
+    """
+    try:
+        text = git(project, "show", f"origin/main:{REGISTRY_LIST}")
+    except subprocess.SubprocessError:
+        return set()
+    return {line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")}
+
+
 def read_board(api, project: Path, pr_heads: dict[str, str], writer_threshold: int) -> Board:
     board = Board(writer_threshold=writer_threshold)
+    board.registries = registry_files(project)
     open_parents = [
         i for i in api.issues(status="todo,in_progress,in_review,blocked")
         if not i.get("parentId") and not i["title"].startswith(("Review:", "Verify:", "ci-fix:", "Rebase "))
@@ -259,7 +289,7 @@ def read_board(api, project: Path, pr_heads: dict[str, str], writer_threshold: i
         writing = parent["status"] in ("todo", "in_progress") or parent["id"] in stage_open
         if writing and f"task/{ident}" not in pr_heads:
             board.writing.add(ident)
-            for f in files:
+            for f in files - board.registries:
                 board.in_flight.setdefault(f, set()).add(ident)
     for parent in open_parents:
         if parent["status"] == "blocked" and not parent.get("assigneeAgentId"):
@@ -371,7 +401,7 @@ def promote(api, agents: dict, project: Path, pr_heads: dict[str, str]) -> tuple
                          blockers=(v.blocker,), note=v.reason)
             elif allocate_and_assign(api, agents, project, issue, body):
                 promoted += 1
-                for token in candidate_paths(body):
+                for token in set(candidate_paths(body)) - board.registries:
                     board.in_flight.setdefault(token, set()).add(ident)
     return promoted, judged
 

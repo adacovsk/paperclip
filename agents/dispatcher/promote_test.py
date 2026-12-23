@@ -1,7 +1,10 @@
 """Decision tests for promote.py.  Run: python3 -m unittest agents/dispatcher/promote_test.py"""
 
 import importlib.util
+import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -187,6 +190,84 @@ class Judge(unittest.TestCase):
     def test_every_release_condition_a_verdict_names_has_a_hold_kind(self):
         self.assertEqual(promote.HOLD_KINDS[promote.Verdict("hold", "why", "AA-4").hold_kind], "until_merge")
         self.assertEqual(promote.HOLD_KINDS["opens its PR"], "until_pr")
+
+
+class Writers(unittest.TestCase):
+    """What counts as writing a file, measured on real worktrees."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.project = Path(tmp.name) / "proj"
+        self.project.mkdir()
+        self.git("init", "-q", "-b", "main")
+        for name, text in {"src/list.rs": "enum List {}\n", "src/old.rs": "fn old() {}\n" * 9,
+                           "data/a.json": "{}\n", "scripts/registry_files.txt": "# registries\n\nsrc/list.rs\n"}.items():
+            self.write(self.project, name, text)
+        self.commit(self.project)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def git(self, *args, cwd=None):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd or self.project,
+                       check=True, capture_output=True)
+
+    def write(self, root, name, text):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+
+    def commit(self, root):
+        self.git("add", "-A", cwd=root)
+        self.git("commit", "-qm", "x", cwd=root)
+
+    def worktree(self, ident):
+        wt = self.project / ".paperclip" / "worktrees" / ident
+        self.git("worktree", "add", "-q", "-b", f"task/{ident}", str(wt), "main")
+        return wt
+
+    def board(self, *idents):
+        parents = [{"id": i, "identifier": i, "title": i, "status": "in_progress", "createdAt": i} for i in idents]
+        api = types.SimpleNamespace(issues=lambda **_: parents, get=lambda _: {})
+        return promote.read_board(api, self.project, {}, 2)
+
+    def test_an_added_file_is_not_a_write(self):
+        wt = self.worktree("AA-1")
+        self.write(wt, "data/b.json", "{}\n")
+        self.commit(wt)
+        self.write(wt, "data/c.json", "{}\n")
+        self.git("add", "-A", cwd=wt)
+        self.write(wt, "data/a.json", "{ }\n")
+        self.assertEqual(promote.branch_files(wt), {"data/a.json"})
+
+    def test_a_rename_writes_the_path_it_takes_away(self):
+        wt = self.worktree("AA-1")
+        self.git("mv", "src/old.rs", "src/new.rs", cwd=wt)
+        self.commit(wt)
+        self.assertEqual(promote.branch_files(wt), {"src/old.rs"})
+
+    def test_branches_adding_records_do_not_hold_the_directory(self):
+        for i in ("AA-1", "AA-2"):
+            wt = self.worktree(i)
+            self.write(wt, f"assets/data/spells/{i}.json", "{}\n")
+            self.commit(wt)
+        body = "**Where**: `assets/data/spells/`, `assets/data/spells/new.json`.\n"
+        self.assertEqual(judge(task(ident="AA-9"), body, self.board("AA-1", "AA-2"), CLEAN, {}).action, "promote")
+
+    def test_a_registry_file_holds_nothing_but_its_split(self):
+        for i in ("AA-1", "AA-2", "AA-3"):
+            wt = self.worktree(i)
+            self.write(wt, "src/list.rs", f"enum List {{ {i[-1]} }}\n")
+            self.commit(wt)
+        board = self.board("AA-1", "AA-2", "AA-3")
+        body = "**Where**: `src/list.rs`.\n"
+        self.assertEqual(judge(task(ident="AA-9"), body, board, CLEAN, {}).action, "promote")
+        split = judge(task("Split `src/list.rs` by family", "AA-9"), body, board, CLEAN, {})
+        self.assertEqual((split.action, split.hold_kind), ("hold", "merges"))
+
+    def test_no_registry_list_exempts_nothing(self):
+        self.git("rm", "-q", "scripts/registry_files.txt")
+        self.commit(self.project)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assertEqual(promote.registry_files(self.project), set())
 
 
 if __name__ == "__main__":
