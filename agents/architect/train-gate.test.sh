@@ -92,7 +92,7 @@ check "  ...names the verify command" "$(said 'train-gate.sh verify 1 2')" 1
 echo "verify:"
 tg verify 1 2;                                check "green build -> 0" "$?" 0
 check "  ...both gates ran, each its own slot" "$(grep -c '^env CARGO_INCREMENTAL=0 cargo' "$DIR/sem.log")" 2
-check "  ...clippy carries the Architect's flags" "$(grep -c -- '-D warnings -A dead-code -A unused-imports' "$DIR/sem.log")" 1
+check "  ...clippy carries the Architect's flags" "$(grep -c -- '-D warnings -A dead-code' "$DIR/sem.log")" 1
 tg check 1 2;                                 check "check after green verify -> 0" "$?" 0
 check "  ...scratch worktree removed" "$(ls -d "$TRAIN_GATE_DIR"/wt-* 2>/dev/null | wc -l)" 0
 check "  ...verified the merge, not a branch" "$(cd "$L" && "$TG" tree 1 2)" "$(git -C "$L" merge-tree --write-tree origin/main refs/train-gate/pr/2)"

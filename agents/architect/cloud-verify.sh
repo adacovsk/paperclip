@@ -226,7 +226,7 @@ breaks these rules is discarded.
 ${sync_text}
 
 2. Gate commands, in this order. Record each exit status.
-     cargo clippy --all-targets -- -D warnings -A dead-code -A unused-imports
+     cargo clippy --all-targets -- -D warnings -A dead-code
      schemas (below)
      cargo test --lib
      cargo test --test <name>                (for each tests/<name>.rs among the task's files)
