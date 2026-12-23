@@ -786,7 +786,9 @@ and a task that cannot touch the boot path gains nothing from it.
 # Runs AFTER Landing, in the task worktree. Non-blocking (`|| true`, own log).
 SEM="$HOME/code/paperclip/agents/architect/cargo-sem.sh"
 BIN=rust-bevy-rpg   # the game binary; the package also has generate_schemas <!-- privacy-ok: cargo needs the literal bin name -->
-( cd "$WORKTREE" && env -u DISPLAY -u WAYLAND_DISPLAY WGPU_ADAPTER_NAME=llvmpipe \
+# A headless run plays the first saved character and fails when there is none.
+( cd "$WORKTREE" && mkdir -p saves/characters && cp -n perf/golden_character.json saves/characters/ \
+  && env -u DISPLAY -u WAYLAND_DISPLAY WGPU_ADAPTER_NAME=llvmpipe \
     "$SEM" env CARGO_INCREMENTAL=0 cargo run --bin "$BIN" -- --smoke \
     > "/tmp/smoke-{task-id}.log" 2>&1; echo "smoke exit $?" >> "/tmp/smoke-{task-id}.log" ) || true
 ```

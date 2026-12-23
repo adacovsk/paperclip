@@ -178,11 +178,12 @@ sccache --start-server >/dev/null 2>&1 || true
 # reuses). A run is not a compile, so the runs take no cargo slot: they start the
 # moment the build is green, HEADLESS_JOBS at a time, alongside the remaining
 # clippy stage. Each runs in its own sandbox under $STATE — the worktree's
-# `assets` and `scripts` symlinked in, an empty `saves/` — because the game writes
+# `assets` and `scripts` symlinked in, its own `saves/` — because the game writes
 # `saves/` relative to its working directory: parallel runs in one directory
 # would race on it, and a run in the worktree would leave it holding files the
-# next night's checkout has to step around. An empty `saves/` is the state a
-# fresh checkout boots from, which is what the Architect's smoke step sees.
+# next night's checkout has to step around. `saves/` holds only the project's
+# golden character: a headless run plays the first character it finds, and exits
+# non-zero when there is none.
 GAME_BIN=rust-bevy-rpg  # <!-- privacy-ok: cargo needs the literal bin name -->
 HEADLESS_JOBS="${TESTER_HEADLESS_JOBS:-2}"
 HEADLESS_TIMEOUT="${TESTER_HEADLESS_TIMEOUT:-900}"
@@ -212,7 +213,8 @@ run_headless() {
   libs="$WT/target/debug/deps:$WT/target/debug:$(rustc --print target-libdir)"
   for entry in "${HEADLESS[@]}"; do
     name="${entry%%|*}" args="${entry#*|}" box="$STATE/headless/${entry%%|*}"
-    rm -rf "$box" && mkdir -p "$box/saves" && ln -s "$WT/assets" "$box/assets" && ln -s "$WT/scripts" "$box/scripts"
+    rm -rf "$box" && mkdir -p "$box/saves/characters" && cp "$WT/perf/golden_character.json" "$box/saves/characters/" \
+      && ln -s "$WT/assets" "$box/assets" && ln -s "$WT/scripts" "$box/scripts"
     # shellcheck disable=SC2086  # $args is word-split on purpose
     ( cd "$box" && env -u DISPLAY -u WAYLAND_DISPLAY WGPU_ADAPTER_NAME=llvmpipe \
         LD_LIBRARY_PATH="$libs" BEVY_ASSET_ROOT="$box" CARGO_MANIFEST_DIR="$box" \
