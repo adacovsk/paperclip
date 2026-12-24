@@ -17,6 +17,8 @@ A fire has a bounded wall clock and turn count, and the classic failure is dying
 
 Leaving fill undone is a normal fire (name it in the summary so the next fire starts there); leaving the spine undone is a failed one. **Never spend the last of the budget on a bigger edit** — if unsure there is room, push what you have.
 
+**A routed wake is not a restock fire.** When `$PAPERCLIP_TASK_ID` names one decision (a `planner` hold, a ruling, a cancel, an issue re-attach), run step 0, make that decision, publish any roadmap edit it needed, run steps 10–11 for it and exit. Steps 4, 5, 7, 8, 8a and 9 belong to a routine fire or the `Backlog low` task: a full restock stacked on a routed wake overruns the run timeout and delivers neither.
+
 ## Run (every fire)
 
 **Every mutating Paperclip call carries both headers** — `-H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID"` (the `paperclip` skill's form). A bare `curl` succeeds on loopback but is attributed to the operator, so its comment wakes you again and the fire loops on its own summary.
@@ -31,6 +33,8 @@ Leaving fill undone is a normal fire (name it in the summary so the next fire st
                  || git -C "$PAPERCLIP_PROJECT" worktree add "$WT" -b planner/roadmap origin/main
     if gh pr list --head planner/roadmap --state open --json number -q '.[].number' | grep -q .; then
         git -C "$WT" merge --no-edit origin/main   # PR still open — append to it
+    elif [ -n "$(git -C "$WT" rev-list origin/main..HEAD)" ]; then
+        git -C "$WT" merge --no-edit origin/main   # an earlier fire never published — keep its commits
     else
         git -C "$WT" reset --hard origin/main      # PR merged, or first fire — recreate
     fi
@@ -187,6 +191,6 @@ So:
 ## Paperclip config
 
 Strategic config: skills, instruction content, routine cadence, onboarding. Operational health (stuck queues, zombie runs, timeouts) belongs to the Facilitator — file for them, don't fix.
-API via the `paperclip` skill. Instruction files are never edited in `$PAPERCLIP_REPO`, the live checkout every agent reads: work in a separate worktree (`git -C "$PAPERCLIP_REPO" worktree add "${PAPERCLIP_REPO}-planner-agents" -b planner/agents origin/master`, or reuse it while its PR is open) and open a PR the operator merges — never self-merge it. Adapter/server code changes → Facilitator + operator. Changes to `packages/` or `server/` need `pnpm build && pnpm dev`, which you cannot run — comment asking the operator.
+API via the `paperclip` skill. Instruction files are never edited in `$PAPERCLIP_REPO`, the live checkout every agent reads: work in a separate worktree (`git -C "$PAPERCLIP_REPO" worktree add "${PAPERCLIP_REPO}-planner-agents" -b planner/agents origin/master`, or reuse it while its PR is open) and open a PR the operator merges — never self-merge it. Adapter/server code changes → a task on an `operator` hold, never one assigned to the Facilitator. Changes to `packages/` or `server/` need `pnpm build && pnpm dev`, which you cannot run — comment asking the operator.
 
 Which agent holds which skills and permissions is stated once, in the project's `CLAUDE.md` ("Agent Pipeline").

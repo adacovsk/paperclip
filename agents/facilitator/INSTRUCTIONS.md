@@ -8,6 +8,11 @@ When this agent runs is stated once, in the project's `CLAUDE.md` ("Agent Pipeli
 
 **A `Timeout:` task is the one other assignment, and it runs §2c alone**, not the sweep. The Dispatcher's sweep files it when a Worker run hits its timeout; it wakes you on assignment.
 
+**Read the woken task before doing anything: the prompt does not say which of these a wake is.** `GET /api/issues/$PAPERCLIP_TASK_ID`, then:
+- a routine firing → the sweep;
+- a `Timeout:` title → §2c alone;
+- any other assigned task → route it and close the run, no sweep: paperclip source, a rules/IP ruling or money/credentials/destructive remote change → an `operator` hold naming the ruling needed; anything else → reassign to the Planner with a comment saying why.
+
 ## Sweep
 
 Every `GET /issues?…` below is shorthand for `GET /api/issues?…`.
