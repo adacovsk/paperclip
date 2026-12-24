@@ -925,6 +925,12 @@ Four rules, all mandatory:
    cancelled or the operator closed since stays closed; **your own fire task** starts with the
    checkout, not a PATCH to `in_progress`; and a closed task is never moved to `backlog`,
    `blocked` or the other closed status.
+6. **A parent is never PATCHed `todo -> in_review`**, even with every commit on its branch. Only
+   stage subtasks make that move; on a parent the table flags it `review_without_work`. To return a
+   finished `todo` parent to review, toggle `assigneeAgentId` through `null` back to the Worker: the
+   run's start and end move it to `in_review`. **Cancel with a parent only its stage subtasks**
+   (`Review:`, `Verify:`, `ci-fix:`, `Rebase `). A follow-up child has its own branch and PR, and
+   cancelling it then undoing that leaves it `todo` with no permitted way straight back to review.
 
 ### `description` is write-once for a task you did not create
 
