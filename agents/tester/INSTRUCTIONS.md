@@ -69,6 +69,8 @@ Read `~/.cache/paperclip-tester/result.json`:
 | `stages.game-build.diagnostics` | errors that stopped the game binary building; a red build leaves every headless stage not run |
 | `stages.smoke`, `stages.scenario-<name>` | the headless runs, in parallel once `game-build` is green: `smoke` boots the game to `InGame`, each `scenario-<name>` drives the project's `scripts/smoke/<name>.smoke` through it. `cause` holds the panic and assertion lines, `log_tail` the end of the run. **Any non-zero exit but `137` is a finding**: the game exits `101` on a panic, and a crash may exit otherwise |
 
+| `headless_failures` | the red headless stages grouped as `{cause, stages}`: one entry per cause, however many runs died of it. What step 4a files from |
+
 The two clippy stages are `pixi.toml`'s `clippy-default` and `clippy-ci`, so a
 red one reproduces with `pixi run clippy-default` or `pixi run clippy-ci`.
 
@@ -125,23 +127,26 @@ fix needs and nothing else:
   the few lines around it.
 - The merges since `last_green` (below).
 
-**4a. Headless: one issue per red headless stage.** First the build: if
+**4a. Headless: one issue per cause.** One fault can stop every run, and is one
+issue then, not one per stage. First the build: if
 `game-build` exited non-zero (not `137`) while `clippy-default` is red too, it is
 the same compile failure and step 3's issue covers it; otherwise ensure one issue
 titled `Game binary does not build on main` with its diagnostics, as in step 3.
 A red build leaves the headless stages not run — no verdict on them, so file and
-close nothing from them. Then the runs. For each `smoke` or
-`scenario-<name>` stage whose exit is non-zero and not `137`, ensure exactly
-one open issue titled:
+close nothing from them. Then the runs. For each entry of `headless_failures`,
+ensure exactly one open issue titled:
 
 ```
-Headless run fails on main: <stage>
+Headless run fails on main: <cause>
 ```
 
-Its body holds the `sha`; the reproduce command, `env -u DISPLAY -u WAYLAND_DISPLAY WGPU_ADAPTER_NAME=llvmpipe cargo run --bin <game> -- --smoke`
+Its body holds the `sha`; the line `Stages: <every stage of the entry>`; the
+reproduce command for the first of them, `env -u DISPLAY -u WAYLAND_DISPLAY WGPU_ADAPTER_NAME=llvmpipe cargo run --bin <game> -- --smoke`
 (or `-- --script scripts/smoke/<name>.smoke` for a scenario); the `cause` lines
-in a code block, or the `log_tail` when `cause` is empty; and the merges since
-`last_green`. If one is already open, leave it alone, as for a test.
+of that stage in a code block, or its `log_tail` when `cause` is empty; and the
+merges since `last_green`. If one is already open, do not open a second: add any
+stage its `Stages:` line lacks, and otherwise leave it alone. Take no stage off
+that line, because step 5 closes the issue by it.
 
 **Merges since the last green run**, for every issue you file: if `last_green`
 is set, `git -C "$PAPERCLIP_PROJECT" log --first-parent --format='%h %s' <last_green>..<sha>`,
@@ -160,8 +165,9 @@ that it is gone:
   `compile_errors` is empty;
 - a test issue, when `stages.test.complete` is `true` and the test is not in
   `failed` (it passes, or no longer exists);
-- a headless issue, when its stage exited `0`, or when no such stage ran and
-  the scenario file is gone from `origin/main`.
+- a headless issue, when every stage on its `Stages:` line exited `0`, or did
+  not run because its scenario file is gone from `origin/main`. An issue without
+  that line names its one stage in the title.
 
 A stage that did not run, or exited anything but `0` or `101`, closes nothing. Closing an issue the
 Planner has labelled `roadmapped` is still correct: its roadmap bullet goes

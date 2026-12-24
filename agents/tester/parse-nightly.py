@@ -28,6 +28,10 @@ HEADLESS_PREFIXES = ("smoke", "scenario-")
 #: Log lines that say why a headless run died: a Rust panic, its location line,
 #: or a scenario assertion.
 HEADLESS_CAUSE = re.compile(r"panicked at|^\s*(thread '.*' )?panicked|assert|ERROR", re.IGNORECASE)
+#: What differs between two runs that died of one cause: when, and on which thread.
+RUN_DETAIL = re.compile(r"^\s*\d{4}-\d\d-\d\dT\S+\s+|^\s*thread '[^']*'\s*(?:\(\d+\)\s*)?")
+#: GitHub refuses a longer title than 256 characters; the prefix needs some of them.
+MAX_CAUSE = 160
 
 RUNNING = re.compile(r"^\s+Running (?:unittests )?(\S+)")
 FAILED = re.compile(r"^test (\S+) \.\.\. FAILED$")
@@ -186,7 +190,9 @@ def stage(state: Path, name: str) -> dict:
     if name.startswith(HEADLESS_PREFIXES):
         # The game binary exits 101 on a panic, the same status cargo test uses
         # for a red test, so every non-zero exit here is a finding with a cause.
-        out["cause"] = [line for line in lines if HEADLESS_CAUSE.search(line)][:20]
+        # Both ends of a long list: what it died of comes last, what led there first.
+        found = [line for line in lines if HEADLESS_CAUSE.search(line)]
+        out["cause"] = found if len(found) <= 20 else found[:10] + found[-10:]
         if rc != 0:
             out["log_tail"] = lines[-30:]
         return out
@@ -204,6 +210,28 @@ def stage(state: Path, name: str) -> dict:
     if rc not in (0, 101):
         out["log_tail"] = lines[-15:]
     return out
+
+
+def headless_cause(stage: dict) -> str:
+    """The one line that says why a headless run died, the same for every run it killed.
+
+    A panic is what ended the run. Short of one, a run may log errors it survives before
+    the one it exits on, so the last line counts.
+    """
+    lines = stage.get("cause") or []
+    line = next((l for l in lines if "panicked at" in l), lines[-1] if lines else None)
+    if line is None:
+        return f"exit {stage['exit']} with no cause in the log"
+    return " ".join(RUN_DETAIL.sub("", line).split())[:MAX_CAUSE].rstrip(" :")
+
+
+def headless_failures(stages: dict) -> list[dict]:
+    """The red headless stages, one entry per cause. A killed run (137) has no verdict."""
+    by_cause: dict[str, list[str]] = {}
+    for name, st in stages.items():
+        if name.startswith(HEADLESS_PREFIXES) and st["ran"] and st["exit"] not in (0, 137):
+            by_cause.setdefault(headless_cause(st), []).append(name)
+    return [{"cause": cause, "stages": names} for cause, names in by_cause.items()]
 
 
 def headless_stages(state: Path) -> list[str]:
@@ -231,12 +259,14 @@ def main() -> int:
     run_exit_file = state / "exit"
     run_exit = int(run_exit_file.read_text().strip()) if run_exit_file.is_file() else 99
     run_log = state / "log"
+    stages = {name: stage(state, name) for name in (*CLIPPY_STAGES, TEST_STAGE, BUILD_STAGE, *headless_stages(state))}
     json.dump(
         {
             "sha": sha or None,
             "exit": run_exit,
             "last_green": last_green or None,
-            "stages": {name: stage(state, name) for name in (*CLIPPY_STAGES, TEST_STAGE, BUILD_STAGE, *headless_stages(state))},
+            "headless_failures": headless_failures(stages),
+            "stages": stages,
             "log_tail": run_log.read_text(errors="replace").splitlines()[-15:]
             if run_exit != 0 and run_log.is_file()
             else [],
