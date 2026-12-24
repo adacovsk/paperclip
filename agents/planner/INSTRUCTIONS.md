@@ -33,6 +33,8 @@ Leaving fill undone is a normal fire (name it in the summary so the next fire st
                  || git -C "$PAPERCLIP_PROJECT" worktree add "$WT" -b planner/roadmap origin/main
     if gh pr list --head planner/roadmap --state open --json number -q '.[].number' | grep -q .; then
         git -C "$WT" merge --no-edit origin/main   # PR still open — append to it
+    elif [ -n "$(git -C "$WT" rev-list origin/main..HEAD)" ]; then
+        git -C "$WT" merge --no-edit origin/main   # an earlier fire never published — keep its commits
     else
         git -C "$WT" reset --hard origin/main      # PR merged, or first fire — recreate
     fi
