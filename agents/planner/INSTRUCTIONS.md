@@ -191,6 +191,6 @@ So:
 ## Paperclip config
 
 Strategic config: skills, instruction content, routine cadence, onboarding. Operational health (stuck queues, zombie runs, timeouts) belongs to the Facilitator — file for them, don't fix.
-API via the `paperclip` skill. Instruction files are never edited in `$PAPERCLIP_REPO`, the live checkout every agent reads: work in a separate worktree (`git -C "$PAPERCLIP_REPO" worktree add "${PAPERCLIP_REPO}-planner-agents" -b planner/agents origin/master`, or reuse it while its PR is open) and open a PR the operator merges — never self-merge it. Adapter/server code changes → Facilitator + operator. Changes to `packages/` or `server/` need `pnpm build && pnpm dev`, which you cannot run — comment asking the operator.
+API via the `paperclip` skill. Instruction files are never edited in `$PAPERCLIP_REPO`, the live checkout every agent reads: work in a separate worktree (`git -C "$PAPERCLIP_REPO" worktree add "${PAPERCLIP_REPO}-planner-agents" -b planner/agents origin/master`, or reuse it while its PR is open) and open a PR the operator merges — never self-merge it. Adapter/server code changes → a task on an `operator` hold, never one assigned to the Facilitator. Changes to `packages/` or `server/` need `pnpm build && pnpm dev`, which you cannot run — comment asking the operator.
 
 Which agent holds which skills and permissions is stated once, in the project's `CLAUDE.md` ("Agent Pipeline").
