@@ -1284,6 +1284,24 @@ class BaseRedMainRepair(unittest.TestCase):
         old = "b" * 40
         self.assertEqual(dispatch.main_repair_due([self.marker("T-1", old), self.marker("T-2")], self.MAIN), [])
 
+    def test_one_probe_is_enough_while_the_launch_gate_holds_main_as_red(self):
+        due = dispatch.main_repair_due([self.marker("T-1")], self.MAIN, held_red=True)
+        self.assertEqual([m.task for m in due], ["T-1"])
+
+    def test_a_held_red_main_needs_a_marker_on_the_code_it_has_now(self):
+        self.assertEqual(dispatch.main_repair_due([self.marker("T-1", "b" * 40)], self.MAIN, held_red=True), [])
+        self.assertEqual(dispatch.main_repair_due([], self.MAIN, held_red=True), [])
+
+    def test_a_docs_only_merge_does_not_retire_a_marker(self):
+        old = "b" * 40
+        due = dispatch.main_repair_due([self.marker("T-1", old), self.marker("T-2")], self.MAIN,
+                                       same_code=lambda sha: sha == old)
+        self.assertEqual({m.task for m in due}, {"T-1", "T-2"})
+
+    def test_a_repair_filed_on_one_verify_says_so(self):
+        body = dispatch.main_repair_body([self.marker("T-1")], self.MAIN, "w", "b")
+        self.assertIn("is red; 1 verify escalated on it.", body)
+
     def test_body_lists_each_error_once_under_compile_errors(self):
         e = "src/a.rs:3 E0252 dup import"
         body = dispatch.main_repair_body(
@@ -1735,6 +1753,12 @@ class MainRepairDedupe(unittest.TestCase):
         self.assertIsNone(dispatch.existing_main_repair([self.repair("bbbbbbbbb", "blocked")], "aaaaaaaaa"))
         self.assertIsNotNone(dispatch.existing_main_repair([self.repair("aaaaaaaaa", "blocked")], "aaaaaaaaa"))
 
+    def test_a_blocked_repair_covers_a_main_with_the_same_code(self):
+        blocked = [self.repair("bbbbbbbbb", "blocked")]
+        self.assertIsNotNone(dispatch.existing_main_repair(blocked, "aaaaaaaaa", lambda sha: sha == "bbbbbbbbb"))
+        done = [self.repair("bbbbbbbbb", "done")]
+        self.assertIsNone(dispatch.existing_main_repair(done, "aaaaaaaaa", lambda sha: True))
+
     def test_a_finished_repair_for_an_older_sha_does_not_block(self):
         self.assertIsNone(dispatch.existing_main_repair([self.repair("bbbbbbbbb", "done")], "aaaaaaaaa"))
 
@@ -1744,6 +1768,59 @@ class MainRepairDedupe(unittest.TestCase):
     def test_a_coordinator_ci_fix_is_not_a_main_repair(self):
         other = {"identifier": "C-1", "title": "ci-fix: run 123 failed", "status": "in_review"}
         self.assertIsNone(dispatch.existing_main_repair([other], "aaaaaaaaa"))
+
+
+class RedMainAsHeld(unittest.TestCase):
+    """What the launch gate holds and what a build reads, from a real repository."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.saved = dispatch.VERIFY_DIR
+        dispatch.VERIFY_DIR = self.root
+        self.git("init", "-q")
+        self.first = self.commit("src/a.rs", "a")
+        self.docs = self.commit("docs/ROADMAP.md", "r")
+        self.code = self.commit("src/a.rs", "b")
+
+    def tearDown(self):
+        dispatch.VERIFY_DIR = self.saved
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        return dispatch.git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", *args).strip()
+
+    def commit(self, path, text):
+        (self.repo / path).parent.mkdir(exist_ok=True)
+        (self.repo / path).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", path)
+        return self.git("rev-parse", "HEAD")
+
+    def test_only_a_docs_merge_leaves_the_code_the_same(self):
+        self.assertTrue(dispatch.same_code(self.repo, self.first, self.docs))
+        self.assertFalse(dispatch.same_code(self.repo, self.first, self.code))
+        self.assertFalse(dispatch.same_code(self.repo, "f" * 40, self.code))
+
+    def test_main_is_held_red_from_a_commit_it_contains(self):
+        self.assertFalse(dispatch.held_as_red(self.repo, self.code))
+        (self.root / ".main-red").write_text(self.docs + "\n")
+        self.assertTrue(dispatch.held_as_red(self.repo, self.code))
+        self.assertFalse(dispatch.held_as_red(self.repo, self.first))
+
+    def test_one_probe_on_a_red_main_files_the_repair(self):
+        (self.root / ".main-red").write_text(self.first + "\n")
+        (self.root / "AA-1.base-red").write_text(f"{self.code}\nAA-2\nsrc/a.rs:3 E0252 dup import\n")
+        self.git("update-ref", "refs/remotes/origin/main", self.code)
+        api = PlannedMainRepair.Api([], {})
+        dispatch.file_main_repair(api, {"Architect": "arch"}, self.repo)
+        self.assertEqual([(m, p) for m, p, _ in api.writes], [("POST", "/issues")])
+        (self.root / ".main-red").unlink()
+        api = PlannedMainRepair.Api([], {})
+        dispatch.file_main_repair(api, {"Architect": "arch"}, self.repo)
+        self.assertEqual(api.writes, [])
 
 
 class PlannedMainRepair(unittest.TestCase):

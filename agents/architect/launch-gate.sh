@@ -12,6 +12,8 @@
 #
 # WHAT MAKES MAIN RED: base-red markers from LAUNCH_GATE_RED_MIN distinct tasks
 # (the agreement that also files a main-repair; one marker can be a misdiagnosis).
+# While `.main-red` stands, the Dispatcher files the repair on one probe's marker:
+# only one verify is out at a time, so a second on the same `main` would never come.
 # The state is then kept in `.main-red`, not re-counted: a requeue deletes the
 # markers of every verify it re-dispatches, and a count would read the moment
 # they all go out again as `main` being fixed.

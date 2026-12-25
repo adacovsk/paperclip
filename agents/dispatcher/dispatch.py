@@ -32,8 +32,9 @@ whole instruction set. This script runs those rows directly:
                                              parent's hold, base-red wait, `planner`
                                              (clean, or modify/delete), `operator` (conflict)
   base-red marker, main touched the break -> requeue the verify (requeue-base-red.sh)
-  base-red markers from 2+ tasks on main    -> file one `ci-fix:` main-repair task,
-                                             unless a live one already exists
+  base-red markers from 2+ tasks on main,   -> file one `ci-fix:` main-repair task,
+    or from 1 while the launch gate holds      unless a live one already exists
+    main as red
   main-repair PR open (draft or ready),     -> merge it now, before its verify
     mergeable                                  (architect/op-merge.sh): a red `main`
                                                gates every other merge
@@ -82,6 +83,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import functools
 import importlib.util
 import json
 import os
@@ -92,6 +94,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -190,6 +193,8 @@ HELD_VERIFY = "Intended assignee: Architect (held"
 REVIEW_WORDS = re.compile(r"\b(review|audit)", re.I)
 #: Distinct verifies that must independently blame the same `origin/main` before
 #: a main-repair is filed. One can be a misdiagnosis; two agreeing is the signal.
+#: While the launch gate holds `main` as red the agreement is already there and only
+#: one verify at a time goes out, so one marker is enough (see `main_repair_due`).
 MAIN_REPAIR_MIN = int(os.environ.get("DISPATCHER_MAIN_REPAIR_MIN", 2))
 VERIFY_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "paperclip-verify"
 
@@ -746,10 +751,26 @@ def parse_base_red(task: str, text: str) -> BaseRed | None:
     return BaseRed(task, lines[0], escalated, tuple(l for l in lines[2:] if l))
 
 
-def main_repair_due(markers: list[BaseRed], main_sha: str) -> list[BaseRed]:
-    """The markers that blame current `main`, when enough distinct tasks agree."""
-    current = [m for m in markers if m.sha == main_sha]
-    return current if len({m.task for m in current}) >= MAIN_REPAIR_MIN else []
+def main_repair_due(markers: list[BaseRed], main_sha: str, held_red: bool = False,
+                    same_code: Callable[[str], bool] = lambda sha: False) -> list[BaseRed]:
+    """The markers that blame current `main`, when enough distinct tasks agree.
+
+    `held_red` is whether the launch gate already holds `main` as red. Enough tasks
+    agreed to set that, and from then on one held verify at a time goes out as the
+    probe, so a second marker on the same `main` never comes: waiting for it left a
+    red `main` with no repair for as long as it stayed red. A probe that blames
+    `main` again is the confirmation.
+
+    `same_code(sha)` is whether nothing cargo or the guards read changed between
+    `sha` and `main`. The roadmap merges several times an hour, and each merge moved
+    the sha off the markers that were agreeing.
+    """
+    current = [m for m in markers if m.sha == main_sha or same_code(m.sha)]
+    return current if len({m.task for m in current}) >= (1 if held_red else MAIN_REPAIR_MIN) else []
+
+
+def escalated_on_it(markers: list[BaseRed]) -> str:
+    return f"{len(markers)} {'verify' if len(markers) == 1 else 'verifies'} escalated on it"
 
 
 def main_repair_body(markers: list[BaseRed], main_sha: str, worktree: str, branch: str) -> str:
@@ -762,7 +783,7 @@ def main_repair_body(markers: list[BaseRed], main_sha: str, worktree: str, branc
     who = ", ".join(sorted({issue_link(m.escalated) for m in markers}))
     return (
         f"worktree: {worktree}\nbranch:   {branch}\n\n"
-        f"Main-repair: origin/main {main_sha} is red; {len(markers)} verifies escalated on it.\n\n"
+        f"Main-repair: origin/main {main_sha} is red; {escalated_on_it(markers)}.\n\n"
         "**What** — Fix `origin/main` so it compiles and its lib tests pass. Breakage already on "
         "`main` is in scope wherever it is; no `#[allow]`/`#[expect]`/`#[ignore]`, no deleted test.\n\n"
         f"**Why** — every verify built on this `main` fails here first, escalates, and sits "
@@ -2465,21 +2486,27 @@ def is_main_repair(issue: dict) -> bool:
     return bool(MAIN_REPAIR_TITLE.match(issue.get("title") or ""))
 
 
-def existing_main_repair(issues: list[dict], short: str) -> dict | None:
+def existing_main_repair(issues: list[dict], short: str,
+                         same_code: Callable[[str], bool] = lambda sha: False) -> dict | None:
     """The main-repair that makes filing another one a duplicate, or None.
 
     Deduping by sha alone filed a new repair on every merge while `main` stayed
     red, since each merge moves the sha and the markers still agree: thirty for
     one breakage at once. Any live repair is the repair for current `main`; one
-    that is `blocked` is waiting on the operator and only covers its own sha, so
-    a stale escalation cannot silence a later break.
+    that is `blocked` is waiting on the operator and only covers its own sha, or a
+    `main` with the same code (`same_code`), so a stale escalation cannot silence a
+    later break and a roadmap merge does not file the same one again.
     """
     for issue in issues:
         if not is_main_repair(issue):
             continue
         if issue["status"] in OPEN - {"blocked"}:
             return issue
-        if short in issue["title"] and issue["status"] != "cancelled":
+        if issue["status"] == "cancelled":
+            continue
+        if short in issue["title"]:
+            return issue
+        if issue["status"] == "blocked" and same_code(issue["title"].split()[1]):
             return issue
     return None
 
@@ -2570,8 +2597,30 @@ def merge_main_repairs(api: Api, project: Path, prs: list[dict]) -> None:
                 )
 
 
+def same_code(project: Path, old: str, new: str) -> bool:
+    """Whether nothing a build reads changed between two commits; False when either is unknown.
+
+    The same paths `launch-gate.sh` leaves out of `moved`.
+    """
+    try:
+        git(project, "diff", "--quiet", old, new, "--", ".", ":(exclude)docs", ":(exclude,glob)**/*.md")
+    except subprocess.SubprocessError:
+        return False
+    return True
+
+
+def held_as_red(project: Path, main_sha: str) -> bool:
+    """Whether `launch-gate.sh` holds `main` as red since a commit `main_sha` contains."""
+    try:
+        red = (VERIFY_DIR / ".main-red").read_text().strip()
+        git(project, "merge-base", "--is-ancestor", red, main_sha)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(red)
+
+
 def file_main_repair(api: Api, agents: dict, project: Path) -> None:
-    """File one `ci-fix:` task when several verifies blame the same red `main`.
+    """File one `ci-fix:` task when verifies agree that the same `main` is red.
 
     Each Architect that hits breakage already on `main` records a base-red marker
     and escalates; nothing else acts on that until the nightly Tester, so a
@@ -2584,16 +2633,17 @@ def file_main_repair(api: Api, agents: dict, project: Path) -> None:
         main_sha = git(project, "rev-parse", "origin/main").strip()
     except subprocess.SubprocessError:
         return
-    due = main_repair_due(base_red_markers(), main_sha)
+    unchanged = functools.cache(lambda sha: same_code(project, sha, main_sha))
+    due = main_repair_due(base_red_markers(), main_sha, held_as_red(project, main_sha), unchanged)
     if not due:
         return
     short = main_sha[:9]
-    if existing_main_repair(api.issues(q="main%20is%20red"), short):
+    if existing_main_repair(api.issues(q="main%20is%20red"), short, unchanged):
         return
     # A planned repair carries no sha, so a blocked one is not known to cover this break.
     if any(i["status"] != "blocked" for i in planned_main_repairs(api)):
         return
-    title = f"ci-fix: {short} — main is red ({len(due)} verifies escalated on it)"
+    title = f"ci-fix: {short} — main is red ({escalated_on_it(due)})"
     labels = {l["name"]: l["id"] for l in api.get("/labels")}
     created = api.write(
         "POST",
