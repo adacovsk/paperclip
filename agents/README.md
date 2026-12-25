@@ -16,7 +16,7 @@ Task work happens in per-task worktrees under
 Operator (human: sets direction, reviews and merges task PRs)
   Planner       — on assignment   — owns the roadmap; files backlog; triages GitHub issues; tunes agent configs
   Coordinator   — :15 and :45     — promotes backlog, allocates worktrees, advances what needs judgment, landing and merge sweeps
-  Dispatcher    — :10 and :40, and every stage-completion or sentinel wake — no model; advances the board mechanically
+  Dispatcher    — :10 and :40, and every stage-completion or sentinel wake — no model; advances the board mechanically, and publishes roadmap commits a dead Planner run left
     Worker      — on assignment   — implements the task; commits to task/{id}; never pushes
     Reviewer    — on assignment   — correctness review of the Worker's diff; commits fixes; never pushes
     Architect   — on assignment   — the build gate: builds, fixes what its task broke, lands
@@ -59,7 +59,7 @@ left in the week.
 | Commit to `task/{id}` | ✓ | ✓ | ✓ | — | merge commit only ⁶ | — | — | — |
 | Push `task/{id}` and open its PR | — | — | ✓ | ✓ (`land.sh`) | ✓ (landing sweep) | — | — | — |
 | Merge a task PR | — | — | — | main-repair only ¹⁰ | — | — | — | — |
-| Merge `planner/roadmap` | — | — | — | — | — | ✓ | — | — |
+| Merge `planner/roadmap` | — | — | — | ✓ (`publish-roadmap.sh`) | — | ✓ (same script) | — | — |
 | Delete a remote `task/*` branch | — | — | — | — | ✓ (after merge) | — | — | ✓ ⁷ |
 | `git worktree add` / `remove` | — | — | — | ✓ (`promote.py`) | ✓ | own worktree | own worktree | — | <!-- privacy-ok: the pipeline's own scripts, not project source -->
 | Create Paperclip tasks | — | files issues | — | ✓ ⁸ | ✓ | ✓ (backlog) | — | ✓ (followups) |
@@ -71,7 +71,7 @@ left in the week.
 Only the operator merges task PRs, except a main-repair the Dispatcher merges (¹⁰), and nobody commits to `main` directly.
 
 1. Only to fix errors its own task caused, or anything on `main` for a main-repair task.
-2. The roadmap has exactly one writer, the `planner/roadmap` branch. The target project's guards fail any task branch, or any other `planner/*` branch, that touches it. The Planner merges its own roadmap PR once the landing gate passes, because the Coordinator promotes from `main` and an unmerged roadmap restocks nothing. This is the only self-merge, and it never extends to a branch carrying code.
+2. The roadmap has exactly one writer, the `planner/roadmap` branch. The target project's guards fail any task branch, or any other `planner/*` branch, that touches it. The Planner merges its own roadmap PR through `planner/publish-roadmap.sh`, which runs every project guard a roadmap diff can break, because the Coordinator promotes from `main` and an unmerged roadmap restocks nothing. The Dispatcher runs the same script on commits a dead Planner run left behind; it writes none itself. This is the only self-merge, and it never extends to a branch carrying code.
 3. Only through its own `planner/agents` worktree of this repo. The operator merges that PR; the Planner never self-merges it.
 4. The Dispatcher runs no cargo itself. It starts builds through `architect/relaunch-verify.sh` (cloud launches) and lands through `architect/land.sh`, whose push runs the pre-push hook.
 5. Only through `tester/run-nightly.sh`, against its own detached worktree of `origin/main`, under `cargo-sem.sh`. It never builds a task branch.
