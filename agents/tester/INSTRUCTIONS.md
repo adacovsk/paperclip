@@ -59,6 +59,7 @@ Read `~/.cache/paperclip-tester/result.json`:
 | `sha` | the `origin/main` commit checked |
 | `exit` | `0` every stage ran · `96`–`99` environment failure, no verdict (`log_tail` says why) |
 | `last_green` | the newest earlier commit on which every stage passed, or `null` |
+| `behind` | merged commits to this check that the copy that ran does not have yet, as `<hash> <subject>`; empty when it is current |
 | `stages.<name>.ran` / `.exit` | whether the stage ran, and cargo's status: `0` clean · `101` red · `137` killed (OOM or signal) · any other non-zero: no verdict; such a stage carries its own `log_tail` |
 | `stages.clippy-default.diagnostics`, `stages.clippy-no-default-features.diagnostics` | each distinct error `{code, message, location}`; under `-D warnings` every lint is one |
 | `stages.test.failed` | `{target, test, output}` per failing test; `output` is the panic message |
@@ -67,8 +68,7 @@ Read `~/.cache/paperclip-tester/result.json`:
 | `stages.test.timings` | where the test stage's time went: `build_seconds` (cargo's own build time), `run_seconds` and `run` (each target's test count and run seconds, slowest first), and `compile_units` (the slowest units from cargo's `--timings` report; they build in parallel, so they overlap and do not sum to the build). Observations only: they never file or close an issue |
 | `stages.test.complete` | `true` only when every test target built and ran; `false` means absence from `failed` proves nothing |
 | `stages.game-build.diagnostics` | errors that stopped the game binary building; a red build leaves every headless stage not run |
-| `stages.smoke`, `stages.scenario-<name>` | the headless runs, in parallel once `game-build` is green: `smoke` boots the game to `InGame`, each `scenario-<name>` drives the project's `scripts/smoke/<name>.smoke` through it. `cause` holds the panic and assertion lines, `log_tail` the end of the run. **Any non-zero exit but `137` is a finding**: the game exits `101` on a panic, and a crash may exit otherwise |
-
+| `stages.smoke`, `stages.scenario-<name>` | the headless runs, in parallel once `game-build` is green: `smoke` boots the game to `InGame`, each `scenario-<name>` drives the project's `scripts/smoke/<name>.smoke` through it. `cause` holds the panic and assertion lines, `log_tail` the end of the run. **Any non-zero exit but `137` is a finding**: the game exits `101` on a panic, and a crash may exit otherwise. `setup_error`, on one that did not run, says why it could not be started |
 | `headless_failures` | the red headless stages grouped as `{cause, stages}`: one entry per cause, however many runs died of it. What step 4a files from |
 
 The two clippy stages are `pixi.toml`'s `clippy-default` and `clippy-ci`, so a
@@ -77,6 +77,24 @@ red one reproduces with `pixi run clippy-default` or `pixi run clippy-ci`.
 Create the label once: `gh label create test-failure --color B60205 --description "Red on origin/main; filed by the Tester" 2>/dev/null || true`.
 
 List what is already open: `gh issue list --label test-failure --state open --json number,title,body --limit 200`.
+
+**The check's own faults are not findings.** An issue on the project says that
+`main` is broken, and the Planner scopes a fix to the game from it. When a stage
+is red because of how the check ran it (a file it did not supply, a path, a tool
+or a setting of this machine), the game is not at fault, so file nothing for that
+stage and close nothing from it. Look for this before filing, in three places:
+
+- a stage with a `setup_error`: always the check's own fault;
+- `behind`: read each commit with
+  `git -C "$HOME/code/paperclip" show <hash> -- agents/tester`. If one repairs what
+  a red stage died of, the fault is already fixed and only waits to be deployed;
+- the reproduce command you are about to write: if the failure needs a condition
+  that only the check creates, such as "with an empty `saves/`", it is the check's.
+
+Put these on the routine's issue instead: a comment with the stages, the cause in
+one line, and what repairs it (for `behind`, the commit and `pnpm deploy:live` in
+`~/code/paperclip`). Report every other stage as usual, then in step 6 `PATCH` the
+routine's issue to `blocked`, not `done`.
 
 **1. Top-level `exit` 96–99: file nothing, close nothing.** No stage produced a
 verdict. Post `log_tail` as a comment on the routine's issue, then `PATCH` the
@@ -175,8 +193,9 @@ stale, and the Planner prunes it on its next fire.
 
 **6. Finish the routine's issue.** Comment a summary: the `sha`, each stage's
 exit, each test target's `results` line that is not `ok`, the issue numbers
-filed and closed, and one timings line: `build_seconds`, `run_seconds`, and
-the five slowest `compile_units`. Then `PATCH` the issue to `done`.
+filed and closed, every entry of `behind`, and one timings line: `build_seconds`,
+`run_seconds`, and the five slowest `compile_units`. Then `PATCH` the issue to
+`done`, unless a fault of the check itself is on it (above): then `blocked`.
 
 ## What not to do
 

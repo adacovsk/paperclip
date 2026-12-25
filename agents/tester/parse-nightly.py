@@ -32,8 +32,12 @@ HEADLESS_CAUSE = re.compile(r"panicked at|^\s*(thread '.*' )?panicked|assert|ERR
 RUN_DETAIL = re.compile(r"^\s*\d{4}-\d\d-\d\dT\S+\s+|^\s*thread '[^']*'\s*(?:\(\d+\)\s*)?")
 #: GitHub refuses a longer title than 256 characters; the prefix needs some of them.
 MAX_CAUSE = 160
+#: The colours the game logs in, to a file too. Left in, they hide a line's timestamp.
+COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
-RUNNING = re.compile(r"^\s+Running (?:unittests )?(\S+)")
+#: `Running unittests src/lib.rs (target/debug/deps/game-1f2e)`: a crate's own unit tests, or
+#: without `unittests` a test target, whose executable carries its name.
+RUNNING = re.compile(r"^\s+Running (unittests )?(\S+)(?: \((\S+)\))?")
 FAILED = re.compile(r"^test (\S+) \.\.\. FAILED$")
 STDOUT_HEADER = re.compile(r"^---- (\S+) stdout ----$")
 DIAGNOSTIC = re.compile(r"^(error|warning)(\[\S+\])?: (.*)$")
@@ -62,12 +66,17 @@ MAX_UNITS = 25
 MAX_DIAGNOSTICS = 60
 
 
-def target_name(path: str) -> str:
-    """`tests/active_modifiers/main.rs` -> `active_modifiers`; `src/lib.rs` -> `lib`."""
-    p = Path(path)
-    if p.parts and p.parts[0] == "tests":
-        return p.parent.name if p.name == "main.rs" else p.stem
-    return "lib" if p.name == "lib.rs" else p.stem
+def target_name(running: re.Match) -> str:
+    """The name `cargo test --test` takes for a test target; `lib` or `main` for unit tests.
+
+    A test target's source path does not give it: cargo prints the path relative to the
+    target's own package, so `integration_tests/main.rs` and the game's `src/main.rs` would
+    both read as `main`.
+    """
+    unit, source, executable = running.groups()
+    if unit or not executable:
+        return Path(source).stem
+    return Path(executable).name.rpartition("-")[0]
 
 
 def diagnostics(lines: list[str]) -> list[dict]:
@@ -139,7 +148,7 @@ def parse_results(lines: list[str]) -> list[tuple[str | None, str]]:
     target, out = None, []
     for line in lines:
         if m := RUNNING.match(line):
-            target = target_name(m.group(1))
+            target = target_name(m)
         elif RESULT.match(line):
             out.append((target, line))
     return out
@@ -154,7 +163,7 @@ def parse_tests(lines: list[str]) -> dict:
 
     for line in lines:
         if m := RUNNING.match(line):
-            target, capturing = target_name(m.group(1)), None
+            target, capturing = target_name(m), None
             continue
         if m := FAILED.match(line):
             failed.append({"target": target, "test": m.group(1)})
@@ -182,9 +191,12 @@ def parse_tests(lines: list[str]) -> dict:
 def stage(state: Path, name: str) -> dict:
     exit_file, log_file = state / f"{name}.exit", state / f"{name}.log"
     if not exit_file.is_file():
-        return {"exit": None, "ran": False}
+        setup = state / f"{name}.setup"
+        reason = {"setup_error": setup.read_text(errors="replace").strip()} if setup.is_file() else {}
+        return {"exit": None, "ran": False, **reason}
     rc = int(exit_file.read_text().strip())
-    lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines() if log_file.is_file() else []
+    log = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else ""
+    lines = COLOUR.sub("", log).splitlines()
     errors = [d for d in diagnostics(lines) if d["level"] == "error"]
     out: dict = {"exit": rc, "ran": True}
     if name.startswith(HEADLESS_PREFIXES):
@@ -235,8 +247,11 @@ def headless_failures(stages: dict) -> list[dict]:
 
 
 def headless_stages(state: Path) -> list[str]:
-    """The headless stages this run recorded, smoke first, then scenarios by name."""
-    names = {p.name.removesuffix(".exit") for p in state.glob("*.exit")}
+    """The headless stages this run recorded, smoke first, then scenarios by name.
+
+    One whose sandbox could not be made has a `.setup` file in place of an `.exit`.
+    """
+    names = {p.stem for suffix in ("exit", "setup") for p in state.glob(f"*.{suffix}")}
     return sorted((n for n in names if n.startswith(HEADLESS_PREFIXES)), key=lambda n: (n != "smoke", n))
 
 
@@ -259,12 +274,14 @@ def main() -> int:
     run_exit_file = state / "exit"
     run_exit = int(run_exit_file.read_text().strip()) if run_exit_file.is_file() else 99
     run_log = state / "log"
+    behind = state / "behind"
     stages = {name: stage(state, name) for name in (*CLIPPY_STAGES, TEST_STAGE, BUILD_STAGE, *headless_stages(state))}
     json.dump(
         {
             "sha": sha or None,
             "exit": run_exit,
             "last_green": last_green or None,
+            "behind": behind.read_text(errors="replace").splitlines() if behind.is_file() else [],
             "headless_failures": headless_failures(stages),
             "stages": stages,
             "log_tail": run_log.read_text(errors="replace").splitlines()[-15:]
