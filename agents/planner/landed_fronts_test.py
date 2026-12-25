@@ -52,6 +52,11 @@ class LandedFronts(unittest.TestCase):
     def test_a_pr_under_the_front_s_title(self):
         self.assertEqual(self.found((5, "task/T-7", "§1.5 — Draw the map in one pass (see §1.5).")), {"1.5": "LANDED"})
 
+    def test_an_operator_merge_under_the_front_s_title(self):
+        merged = landed.merges("Merge #5: §1.5 — Draw the map in one pass (see §1.5).\x1f\x1e\n")
+        front = landed.fronts(ROADMAP)[4]
+        self.assertEqual(landed.evidence(front, merged, {}), ("LANDED", "PR #5 merged under its title"))
+
     def test_a_pr_from_the_claimed_task(self):
         self.assertEqual(self.found((5, "task/T-101", "Widgets, reworded")), {"1.1": "LANDED"})
 
