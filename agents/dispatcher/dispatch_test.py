@@ -1089,6 +1089,122 @@ class StartPublish(unittest.TestCase):
             dispatch.start_publish(mock.Mock(dry_run=False), {"identifier": "AA-1"})
         popen.assert_not_called()
 
+class PublishRoadmap(unittest.TestCase):
+    """Roadmap commits a dead Planner run left behind reach main without a model."""
+
+    AGENTS = {"Planner": "planner"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.project, self.wt, self.verify = root / "proj", root / "proj-planner", root / "verify"
+        for p in (mock.patch.object(dispatch, "VERIFY_DIR", self.verify),
+                  mock.patch.object(dispatch, "STATE_DIR", root / "state")):
+            p.start(); self.addCleanup(p.stop)
+        self.git(None, "init", "-q", "-b", "main", str(self.project))
+        self.commit(self.project, "base")
+        self.git(self.project, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git(self.project, "worktree", "add", "-q", str(self.wt), "-b", "planner/roadmap", "main")
+        self.live, self.open = [], []
+        self.api = mock.Mock(dry_run=False)
+        self.api.get.side_effect = lambda path: self.live if path == "/live-runs" else None
+        self.api.issues.side_effect = lambda **q: self.open
+        starter = mock.patch.object(dispatch, "start_roadmap_publish", return_value=True)
+        self.real_start = dispatch.start_roadmap_publish
+        self.start = starter.start(); self.addCleanup(starter.stop)
+
+    def git(self, cwd, *args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True, capture_output=True)
+
+    def commit(self, tree, name):
+        (tree / name).write_text(name)
+        self.git(tree, "add", name)
+        self.git(tree, "commit", "-q", "-m", name)
+
+    def finish(self, rc, said):
+        self.verify.mkdir(exist_ok=True)
+        (self.verify / "roadmap.publish.out").write_text(f"noise\n{said}\n")
+        (self.verify / "roadmap.publish.rc").write_text(f"{rc}\n")
+
+    def sweep(self, later=0):
+        real = time.time
+        with mock.patch.object(dispatch.time, "time", lambda: real() + later):
+            dispatch.publish_roadmap(self.api, self.AGENTS, self.project)
+
+    def test_nothing_off_main_starts_nothing(self):
+        self.sweep()
+        self.start.assert_not_called()
+
+    def test_no_planner_worktree_starts_nothing(self):
+        self.git(self.project, "worktree", "remove", str(self.wt))
+        self.sweep()
+        self.start.assert_not_called()
+
+    def test_left_behind_commits_are_published(self):
+        self.commit(self.wt, "prune")
+        self.sweep()
+        self.start.assert_called_once_with(self.project)
+
+    def test_the_script_runs_detached_and_its_answer_is_read(self):
+        script = self.wt.parent / "planner" / "publish-roadmap.sh"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\necho \"refused in $PAPERCLIP_PROJECT\"; exit 1\n")
+        script.chmod(0o755)
+        with mock.patch.object(dispatch, "HERE", self.wt.parent / "dispatcher"):
+            self.assertTrue(self.real_start(self.project))
+        for _ in range(100):
+            if (self.verify / "roadmap.publish.rc").exists():
+                break
+            time.sleep(0.05)
+        dispatch.collect_publish(self.api, "planner")
+        self.assertIn(f"refused in {self.project}", self.api.write.call_args.args[2]["description"])
+        self.assertEqual(list(self.verify.iterdir()), [])
+
+    def test_a_live_planner_run_publishes_its_own(self):
+        self.commit(self.wt, "prune")
+        self.live = [{"id": "r1", "agentId": "planner"}]
+        self.sweep()
+        self.start.assert_not_called()
+        self.live = [{"id": "r2", "agentId": "worker"}]
+        self.sweep()
+        self.start.assert_called_once()
+
+    def test_a_refusal_files_one_task_and_waits_for_a_move(self):
+        self.commit(self.wt, "prune")
+        self.sweep()
+        self.finish(1, "publish-roadmap: refused: conflicts with main")
+        self.sweep(later=3600)
+        method, path, body, _ = self.api.write.call_args.args
+        self.assertEqual((method, path, body["assigneeAgentId"], body["status"]), ("POST", "/issues", "planner", "todo"))
+        self.assertIn("refused: conflicts with main", body["description"])
+        self.assertEqual(self.start.call_count, 1)
+        self.open = [{"title": dispatch.PUBLISH_REFUSED}]
+        self.commit(self.wt, "resolved")
+        self.sweep(later=3600)
+        self.assertEqual(self.start.call_count, 2)
+        self.finish(1, "publish-roadmap: refused: still conflicts")
+        self.sweep(later=7200)
+        self.assertEqual(self.api.write.call_count, 1)
+
+    def test_an_outage_is_tried_again_after_a_pause_and_files_nothing(self):
+        self.commit(self.wt, "prune")
+        self.sweep()
+        self.finish(3, "publish-roadmap: not published, try again: push failed")
+        self.sweep()
+        self.assertEqual(self.start.call_count, 1)
+        self.sweep(later=dispatch.PUBLISH_PAUSE + 1)
+        self.assertEqual(self.start.call_count, 2)
+        self.api.write.assert_not_called()
+
+    def test_a_dry_run_starts_and_writes_nothing(self):
+        self.commit(self.wt, "prune")
+        self.api.dry_run = True
+        self.sweep()
+        self.start.assert_not_called()
+        self.assertFalse(self.verify.exists())
+
+
 class VerifyLanded(unittest.TestCase):
     VERIFY = {"status": "in_review", "createdAt": "2026-01-01T00:00:00.000Z"}
     HEAD = "b" * 40
@@ -2017,7 +2133,7 @@ class SweepSurvivesFailedReads(unittest.TestCase):
     PR_STEPS = ("close_landed_verifies", "merge_main_repairs", "release_holds")
     OTHER_STEPS = ("collect_landings", "close_superseded", "requeue_base_red", "route_sentinels",
                    "file_main_repair", "dedupe_duplicates", "sweep_issue_links", "park_stranded_todos",
-                   "facilitator_checks")
+                   "facilitator_checks", "publish_roadmap")
 
     class Api:
         dry_run = False

@@ -39,6 +39,8 @@ whole instruction set. This script runs those rows directly:
                                                gates every other merge
   free Worker slots, promotion open         -> promote backlog (promote.py); candidates
                                              needing judgment go to the Coordinator
+  roadmap commits off main, no Planner run  -> publish them (planner/publish-roadmap.sh,
+                                             detached); refused -> one Planner task
   verify sentinel not yet routed            -> settle it without a model, or wake the
                                              Architect on that Verify once
   Verify dispatched                         -> launch it here, in the cloud lane or locally,
@@ -166,6 +168,11 @@ RELEASE_KINDS = {"until_merge": "merge", "until_pr": "pr"}
 #: to the Planner rather than leaving it in the blocked pool, as `todo`: the
 #: server fires no assignment wake on a `blocked` (or `backlog`) task.
 PLANNER_HOLD = "planner"
+#: The one Planner task a refused roadmap publish files, matched by title.
+PUBLISH_REFUSED = "Roadmap commits will not publish"
+#: Seconds between two tries, and the most one may take: its guards run in about a minute.
+PUBLISH_PAUSE = 600
+PUBLISH_LIMIT = 1800
 #: The server's limit on a hold's note.
 HOLD_NOTE_MAX = 500
 #: The server's limit on a build record's note.
@@ -1714,6 +1721,8 @@ def sweep(api: Api, project: Path) -> None:
     # and it skips only the branch sweep when `branch_heads` is None.
     with skip_unreachable("facilitator-checks"):
         facilitator_checks(api, project, roster, branch_heads)
+    with skip_unreachable("publish-roadmap"):
+        publish_roadmap(api, agents, project)
     # Before release_holds: a hold on a cancelled duplicate reads as released, so it
     # must move to the surviving copy first or the waiting task is freed early.
     with skip_unreachable("dedupe") as deduped:
@@ -2753,6 +2762,99 @@ def dedupe_duplicates(api: Api, project: Path) -> int:
     cancelled = dedupe.sweep(api, project)
     save_state("dedupe.json", {"at": time.time()}, api.dry_run)
     return cancelled
+
+
+def publish_files() -> tuple[Path, Path, Path]:
+    """The roadmap publish's pid, output and exit code (written last), like a landing's."""
+    return tuple(VERIFY_DIR / f"roadmap.publish.{ext}" for ext in ("pid", "out", "rc"))
+
+
+def publish_running() -> bool:
+    try:
+        pid = int(publish_files()[0].read_text())
+        return b"publish-roadmap" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except (OSError, ValueError):
+        return False
+
+
+def collect_publish(api: Api, planner: str | None) -> None:
+    """Report a finished roadmap publish; a refusal becomes one Planner task."""
+    pid_f, out_f, rc_f = publish_files()
+    try:
+        rc = int(rc_f.read_text().strip())
+        said = (out_f.read_text().strip().splitlines() or [f"publish-roadmap.sh exit {rc}"])[-1]
+    except (OSError, ValueError):
+        return
+    print(f"roadmap {said}", flush=True)
+    if rc == 1 and planner and not any(
+        i["title"] == PUBLISH_REFUSED for i in api.issues(status=",".join(sorted(OPEN)), assigneeAgentId=planner)
+    ):
+        api.write("POST", "/issues", {
+            "title": PUBLISH_REFUSED,
+            "description": f"`publish-roadmap.sh` will not merge the commits on `planner/roadmap`:\n\n> {said}\n\n"
+                           "Fix that on the branch, run the script again (Planner step 7), and close this task "
+                           "once it prints `merged`. Until then nothing the roadmap gains reaches `main`.",
+            "status": "todo",
+            "priority": "high",
+            "assigneeAgentId": planner,
+        }, "roadmap file Planner task: publish refused")
+    if rc != 1:  # not a verdict on these commits, so nothing to remember them by
+        save_state("roadmap-publish.json", {"at": time.time()}, api.dry_run)
+    if not api.dry_run:
+        for f in (pid_f, out_f, rc_f):
+            f.unlink(missing_ok=True)
+
+
+def publish_roadmap(api: Api, agents: dict, project: Path) -> None:
+    """Publish roadmap commits no Planner run is left to publish.
+
+    The Planner publishes at step 7, but a run that times out between its commit
+    and its push leaves the commit on this machine only, and it wakes on demand,
+    not on a schedule. A refusal stands until the head or main moves; anything
+    else that left commits behind (network, GitHub) is tried again after a pause.
+    """
+    planner = agents.get("Planner")
+    collect_publish(api, planner)
+    worktree = Path(f"{project}-planner")
+    if not worktree.is_dir() or publish_running():
+        return
+    refs = subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/heads/planner/roadmap"],
+                          cwd=worktree, capture_output=True, text=True, timeout=60)
+    head = refs.stdout.strip()
+    if refs.returncode or not git(worktree, "rev-list", "-n1", f"origin/main..{head}").strip():
+        return
+    if any(r.get("agentId") == planner for r in api.get("/live-runs") or []):
+        return  # its own step 7 publishes
+    tried = f"{head} {git(worktree, 'rev-parse', 'origin/main').strip()}"
+    state = load_state("roadmap-publish.json")
+    waited = time.time() - state.get("at", 0)
+    if waited < PUBLISH_PAUSE or (state.get("tried") == tried and waited < HANDOFF_RESEND):
+        return
+    if api.dry_run:
+        print(f"DRY roadmap publish {head[:9]}: would start publish-roadmap.sh", flush=True)
+        return
+    if start_roadmap_publish(project):
+        save_state("roadmap-publish.json", {"tried": tried, "at": time.time()}, False)
+
+
+def start_roadmap_publish(project: Path) -> bool:
+    """Start `publish-roadmap.sh` detached from the sweep; False when it did not start."""
+    pid_f, out_f, rc_f = publish_files()
+    VERIFY_DIR.mkdir(parents=True, exist_ok=True)
+    script = f'timeout {PUBLISH_LIMIT} "$0" > "$OUT" 2>&1; echo $? > "$RC.tmp" && mv "$RC.tmp" "$RC"'
+    try:
+        proc = subprocess.Popen(
+            ["bash", "-c", script, str(HERE.parent / "planner" / "publish-roadmap.sh")],
+            env={**os.environ, "PAPERCLIP_PROJECT": str(project), "OUT": str(out_f), "RC": str(rc_f)},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,  # outlives the sweep
+        )
+    except OSError as exc:
+        print(f"roadmap publish-roadmap.sh did not start ({exc})", flush=True)
+        return False
+    pid_f.write_text(str(proc.pid))
+    print(f"roadmap started publish-roadmap.sh (pid {proc.pid})", flush=True)
+    return True
 
 
 def sweep_issue_links(api: Api, project: Path, agents: dict) -> None:
