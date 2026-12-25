@@ -43,6 +43,11 @@ class HeadlessFailures(unittest.TestCase):
             ],
         )
 
+    def test_a_log_in_colour_is_grouped_like_a_plain_one(self):
+        line = "\x1b[2m2026-12-24T10:42:%d.5Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mgame\x1b[0m\x1b[2m:\x1b[0m no character to play\n"
+        self.assertEqual(self.result({"smoke": (1, line % 28), "scenario-basic": (1, line % 31)}),
+                         [{"cause": "ERROR game: no character to play", "stages": ["smoke", "scenario-basic"]}])
+
     def test_the_panic_after_many_survived_errors_is_the_cause(self):
         log = "ERROR a sound is missing\n" * 40 + "thread 'main' (1) panicked at src/a.rs:3:5:\nboom\n"
         self.assertEqual(self.result({"smoke": (101, log)}), [{"cause": "panicked at src/a.rs:3:5", "stages": ["smoke"]}])

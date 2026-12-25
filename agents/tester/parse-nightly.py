@@ -32,6 +32,8 @@ HEADLESS_CAUSE = re.compile(r"panicked at|^\s*(thread '.*' )?panicked|assert|ERR
 RUN_DETAIL = re.compile(r"^\s*\d{4}-\d\d-\d\dT\S+\s+|^\s*thread '[^']*'\s*(?:\(\d+\)\s*)?")
 #: GitHub refuses a longer title than 256 characters; the prefix needs some of them.
 MAX_CAUSE = 160
+#: The colours the game logs in, to a file too. Left in, they hide a line's timestamp.
+COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
 #: `Running unittests src/lib.rs (target/debug/deps/game-1f2e)`: a crate's own unit tests, or
 #: without `unittests` a test target, whose executable carries its name.
@@ -193,7 +195,8 @@ def stage(state: Path, name: str) -> dict:
         reason = {"setup_error": setup.read_text(errors="replace").strip()} if setup.is_file() else {}
         return {"exit": None, "ran": False, **reason}
     rc = int(exit_file.read_text().strip())
-    lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines() if log_file.is_file() else []
+    log = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else ""
+    lines = COLOUR.sub("", log).splitlines()
     errors = [d for d in diagnostics(lines) if d["level"] == "error"]
     out: dict = {"exit": rc, "ran": True}
     if name.startswith(HEADLESS_PREFIXES):
