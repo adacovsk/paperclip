@@ -14,16 +14,19 @@ m = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(m)
 
 
+def parse(files: dict[str, str]) -> dict:
+    """The result JSON for a state directory holding `files`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, text in {"exit": "0", **files}.items():
+            (Path(tmp) / name).write_text(text)
+        out = subprocess.run([sys.executable, SCRIPT, tmp, "abc", ""], capture_output=True, text=True, check=True)
+        return json.loads(out.stdout)
+
+
 class HeadlessFailures(unittest.TestCase):
     def result(self, runs: dict[str, tuple[int, str]]) -> list[dict]:
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            (state / "exit").write_text("0")
-            for name, (code, log) in runs.items():
-                (state / f"{name}.exit").write_text(str(code))
-                (state / f"{name}.log").write_text(log)
-            out = subprocess.run([sys.executable, SCRIPT, tmp, "abc", ""], capture_output=True, text=True, check=True)
-            return json.loads(out.stdout)["headless_failures"]
+        files = {f"{name}.exit": str(code) for name, (code, _) in runs.items()}
+        return parse(files | {f"{name}.log": log for name, (_, log) in runs.items()})["headless_failures"]
 
     def test_runs_that_die_of_one_cause_are_one_failure(self):
         self.assertEqual(
@@ -50,6 +53,30 @@ class HeadlessFailures(unittest.TestCase):
     def test_a_silent_death_is_named_by_its_exit(self):
         self.assertEqual(self.result({"smoke": (124, "loading\n")}),
                          [{"cause": "exit 124 with no cause in the log", "stages": ["smoke"]}])
+
+    def test_a_run_that_could_not_be_started_is_no_failure_and_says_why(self):
+        r = parse({"smoke.setup": "cp: cannot stat 'golden_character.json'\n", "scenario-basic.exit": "0"})
+        self.assertEqual(r["headless_failures"], [])
+        self.assertEqual(r["stages"]["smoke"],
+                         {"exit": None, "ran": False, "setup_error": "cp: cannot stat 'golden_character.json'"})
+
+
+class TestTargets(unittest.TestCase):
+    def test_a_test_target_in_its_own_package_is_not_mistaken_for_the_games_unit_tests(self):
+        log = """\
+     Running integration_tests/main.rs (target/debug/deps/integration_tests-ea2e2f2defce1c07)
+test vision::sees ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+     Running unittests src/lib.rs (target/debug/deps/a_game-925cb58785bd5151)
+test ai::flees ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+     Running unittests src/main.rs (target/debug/deps/a_game-7f4800f71a8f33cb)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+"""
+        test = parse({"test.exit": "101", "test.log": log})["stages"]["test"]
+        self.assertEqual([(f["target"], f["test"]) for f in test["failed"]],
+                         [("integration_tests", "vision::sees"), ("lib", "ai::flees")])
+        self.assertEqual(set(test["timings"]["run"]), {"integration_tests", "lib", "main"})
 
 
 if __name__ == "__main__":

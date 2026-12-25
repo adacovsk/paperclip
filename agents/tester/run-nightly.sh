@@ -19,6 +19,8 @@
 #   log             setup output, and why the run stopped if it stopped early
 #   <stage>.log     cargo's full output for that stage
 #   <stage>.exit    its exit status (137 = killed)
+#   <stage>.setup   why a headless run could not be started; it has no .exit then
+#   behind          merged changes to this check that this copy of it lacks
 #   exit            0 once every stage ran; 96-99 = environment, no verdict
 #   <stage>-timing.html  cargo's --timings report, for a stage that asks for one
 #   result.json     written last; its presence is what the Tester reads
@@ -39,6 +41,7 @@ REPO="${TESTER_REPO:-adacovsk/bevy-rpg}"
 WT="${TESTER_WORKTREE:-$HOME/code/bevy-rpg-tester}"
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SEM="$HERE/../architect/cargo-sem.sh"
+DEPLOY_BRANCH="${PAPERCLIP_DEPLOY_BRANCH:-master}"
 
 #: name | extra cargo-sem env | cargo command. The two clippy spellings are
 #: pixi.toml's `clippy-default` and `clippy-ci`, so a red stage reproduces with
@@ -62,7 +65,7 @@ if [ -f "$STATE/pid" ] && kill -0 "$(cat "$STATE/pid")" 2>/dev/null; then
   exit 0
 fi
 echo $$ > "$STATE/pid"
-rm -f "$STATE/result.json" "$STATE/exit" "$STATE"/*.exit "$STATE"/*.log "$STATE"/*-timing.html
+rm -f "$STATE/result.json" "$STATE/exit" "$STATE/behind" "$STATE"/*.exit "$STATE"/*.setup "$STATE"/*.log "$STATE"/*-timing.html
 : > "$STATE/log"
 
 wake() {
@@ -160,6 +163,10 @@ else
     || { echo "WORKTREE: could not create $WT" >> "$STATE/log"; finish 97; exit 97; }
 fi
 SHA="$(git -C "$WT" rev-parse HEAD)"
+# This script runs from a checkout that is updated by hand, so a fix to it can be merged and
+# not yet here. Best effort: not knowing costs a remark, not the verdict.
+git -C "$HERE" fetch -q origin "$DEPLOY_BRANCH" 2>/dev/null \
+  && git -C "$HERE" log --no-merges --format='%h %s' "HEAD..origin/$DEPLOY_BRANCH" -- . > "$STATE/behind"
 echo "tester: origin/main at $SHA" >> "$STATE/log"
 post_status "$SHA" pending "nightly clippy x2 + tests + headless running"
 cd "$WT" || { finish 97; exit 97; }
@@ -194,27 +201,35 @@ for scenario in scripts/smoke/*.smoke; do
 done
 STAGES=("${STAGES[@]:0:2}" "game-build||cargo build --bin $GAME_BIN" "${STAGES[@]:2}")
 
-# Drop the previous night's build of the project crate before building this one.
-# Each night checks a different `main`, so cargo writes the crate's artifacts
+# Drop the previous night's build of the project's crates before building this one.
+# Each night checks a different `main`, so cargo writes the crates' artifacts
 # under fresh hashes and never reuses or removes the old ones: left alone,
 # `target/` grows by a full crate build per night until the disk fills. Nothing
-# is lost — the stages run with CARGO_INCREMENTAL=0 and would recompile the crate
+# is lost — the stages run with CARGO_INCREMENTAL=0 and would recompile the crates
 # regardless — and the dependency artifacts, which are reused, stay. Not a
 # compile, so it takes no cargo slot. A failed clean costs disk, not the verdict.
-cargo clean -p "$GAME_BIN" >> "$STATE/log" 2>&1 \
+cargo clean --workspace >> "$STATE/log" 2>&1 \
   || echo "CLEAN: could not drop the previous build; continuing" >> "$STATE/log"
 
 # Every headless run, HEADLESS_JOBS at a time. Run without cargo, so the binary
 # needs what `cargo run` would have supplied: the toolchain's and the build's
 # shared libraries (the dev profile links Bevy dynamically), and an asset root —
 # Bevy otherwise looks beside the executable.
+#
+# A run whose sandbox cannot be made is not started: the game would die of what is
+# missing, and that reads as a fault of the game when it is one of this script.
+make_sandbox() {
+  rm -rf "$1" && mkdir -p "$1/saves/characters" \
+    && cp "$WT/perf/golden_character.json" "$1/saves/characters/" \
+    && ln -s "$WT/assets" "$1/assets" && ln -s "$WT/scripts" "$1/scripts"
+}
 run_headless() {
   local bin="$WT/target/debug/$GAME_BIN" libs entry name args box running=0
   libs="$WT/target/debug/deps:$WT/target/debug:$(rustc --print target-libdir)"
   for entry in "${HEADLESS[@]}"; do
     name="${entry%%|*}" args="${entry#*|}" box="$STATE/headless/${entry%%|*}"
-    rm -rf "$box" && mkdir -p "$box/saves/characters" && cp "$WT/perf/golden_character.json" "$box/saves/characters/" \
-      && ln -s "$WT/assets" "$box/assets" && ln -s "$WT/scripts" "$box/scripts"
+    if ! make_sandbox "$box" 2> "$STATE/$name.setup"; then continue; fi
+    rm -f "$STATE/$name.setup"
     # shellcheck disable=SC2086  # $args is word-split on purpose
     ( cd "$box" && env -u DISPLAY -u WAYLAND_DISPLAY WGPU_ADAPTER_NAME=llvmpipe \
         LD_LIBRARY_PATH="$libs" BEVY_ASSET_ROOT="$box" CARGO_MANIFEST_DIR="$box" \

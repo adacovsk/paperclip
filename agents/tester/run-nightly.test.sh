@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Test for run-nightly.sh against throwaway repos, with cargo, the semaphore, gh and the
+# game stubbed. The stub game fails without a saved character, as the real one does.
+#
+# Run: bash agents/tester/run-nightly.test.sh
+set -u
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+DIR="$(mktemp -d)"
+trap 'rm -rf "$DIR"' EXIT
+PASS=0; FAIL=0
+check() { [ "$2" = "$3" ] && { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; } \
+                         || { FAIL=$((FAIL+1)); printf '  FAIL %s (expected %s, got %s)\n' "$1" "$3" "$2"; }; }
+
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+export HOME="$DIR/home" XDG_CACHE_HOME="$DIR/cache" PAPERCLIP_PROJECT="$DIR/game" TESTER_WORKTREE="$DIR/game-tester"
+unset PAPERCLIP_API_URL PAPERCLIP_AGENT_ID PAPERCLIP_DEPLOY_BRANCH
+RESULT="$XDG_CACHE_HOME/paperclip-tester/result.json"
+mkdir -p "$HOME" "$DIR/bin"
+
+stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$1"; chmod +x "$1"; }
+stub "$DIR/bin/sccache" 'exit 0'
+stub "$DIR/bin/rustc" 'echo /nowhere'
+stub "$DIR/bin/gh" 'exit 0'
+stub "$DIR/game-binary" 'ls saves/characters/*.json >/dev/null 2>&1 && [ -d assets ] && [ -d scripts ] && exit 0
+echo "ERROR game: no character to play"; exit 1'
+stub "$DIR/bin/cargo" "[ \"\$1\" = build ] && mkdir -p target/debug && cp $DIR/game-binary \"target/debug/\${@: -1}\"; exit 0"
+export PATH="$DIR/bin:$PATH"
+
+# The game's repository, and the checkout this check runs from; each with an origin.
+repo() { git init -q --bare -b "$2" "$1.git" && git clone -q "$1.git" "$1" 2>/dev/null && cd "$1"; }
+push() { git add -A && git commit -qm "$1" && git push -q origin HEAD; }
+repo "$DIR/game" main
+mkdir -p assets scripts/smoke perf && touch assets/a scripts/smoke/basic.smoke && echo '{}' > perf/golden_character.json
+push base
+repo "$DIR/pipeline" master
+mkdir -p agents/architect && cp -r "$HERE" agents/tester
+stub agents/architect/cargo-sem.sh 'exec "$@"'
+push base
+
+run() { bash "$DIR/pipeline/agents/tester/run-nightly.sh" issue-1 > "$DIR/out" 2>&1; }
+result() { python3 -c "import json,sys; r = json.load(open(sys.argv[1])); print($1)" "$RESULT"; }
+
+echo "every headless run has a character to play"
+run
+check "smoke" "$(result 'r["stages"]["smoke"]["exit"]')" 0
+check "scenario" "$(result 'r["stages"]["scenario-basic"]["exit"]')" 0
+check "no failures" "$(result 'r["headless_failures"]')" "[]"
+check "the check is current" "$(result 'r["behind"]')" "[]"
+check "main is green" "$(cat "$XDG_CACHE_HOME/paperclip-tester/last-green")" "$(git -C "$DIR/game" rev-parse HEAD)"
+
+echo "a character the check cannot supply is its own fault, not the game's"
+rm "$XDG_CACHE_HOME/paperclip-tester/last-green"
+cd "$DIR/game" && git rm -q perf/golden_character.json && push "move the character"
+run
+check "not started" "$(result 'r["stages"]["smoke"]["ran"]')" False
+check "says why" "$(result '"golden_character.json" in r["stages"]["smoke"]["setup_error"]')" True
+check "no failures" "$(result 'r["headless_failures"]')" "[]"
+check "main is not called green" "$([ -f "$XDG_CACHE_HOME/paperclip-tester/last-green" ] && echo yes || echo no)" no
+
+echo "a merged fix to the check that is not deployed here is named"
+git clone -q "$DIR/pipeline.git" "$DIR/other" && cd "$DIR/other"
+echo >> agents/tester/run-nightly.sh; push "Repair the check"
+echo x > agents/architect/x; push "Something else"
+run
+check "behind" "$(result '[b.split(" ", 1)[1] for b in r["behind"]]')" "['Repair the check']"
+
+echo; echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
