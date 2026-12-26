@@ -85,6 +85,32 @@ class Judge(unittest.TestCase):
         board = self.board(in_flight={"src/other.rs": {"AA-2", "AA-3"}, "src/components/x.rs": {"AA-2", "AA-3"}})
         self.assertEqual(judge(task(), body, board, CLEAN, {}).action, "promote")
 
+    def test_a_folder_does_not_hold_but_a_file_named_beside_it_does(self):
+        busy = {f"src/systems/ability_mechanics/execute/{n}.rs": {"AA-2", "AA-3"} for n in "ab"}
+        board = self.board(in_flight=busy)
+        for where in ("src/systems/ability_mechanics/", "src/systems/ability_mechanics/execute"):
+            self.assertEqual(judge(task(), f"**Where**: `{where}`.\n", board, CLEAN, {}).action, "promote")
+        body = "**Where**: `src/systems/ability_mechanics/`, `src/systems/ability_mechanics/execute/a.rs`.\n"
+        v = judge(task(), body, board, CLEAN, {})
+        self.assertEqual(v.action, "hold")
+        self.assertIn("execute/a.rs", v.reason)
+
+    def test_a_file_type_the_parser_does_not_know_is_still_a_file(self):
+        self.assertFalse(promote.is_folder("assets/locales/en/hotbar.ftl"))
+        board = self.board(in_flight={"assets/locales/en/hotbar.ftl": {"AA-2", "AA-3"}})
+        self.assertEqual(judge(task(), "`assets/locales/en/hotbar.ftl`", board, CLEAN, {}).action, "hold")
+
+    def test_only_a_standing_hold_on_a_folder_is_let_go(self):
+        def held(note, kind="until_pr", **kw):
+            return promote.held_on_folder({"kind": kind, "note": note, **kw})
+        self.assertTrue(held("`src/systems/ability_mechanics/` has 39 live writers"))
+        self.assertTrue(held("src/systems/ability_mechanics/ has 39 live writers"))
+        self.assertFalse(held("`src/systems/foo.rs` has 2 live writers"))
+        self.assertFalse(held("same-shaped chain"))
+        self.assertFalse(held(None))
+        self.assertFalse(held("`src/systems/x/` has 3 live writers", kind="until_merge"))
+        self.assertFalse(held("`src/systems/x/` has 3 live writers", reheld=True))
+
     def test_a_held_sibling_is_not_in_flight(self):
         v = judge(task(), BODY, self.board(), (1, "AA-9\tblocked\tnames §4.983\tx\n"), {})
         self.assertEqual(v.action, "promote")

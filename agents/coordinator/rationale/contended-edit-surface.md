@@ -52,6 +52,18 @@ directory, so a data directory with one file per record held its third new recor
 two, though no two of them share a file. Two branches adding the same path are a duplicate task, which
 the claims check stops earlier. A rename still counts for the path it takes away.
 
+## Why a folder has no writers
+
+A `Where:` line often names a folder, because the file the work will land in is not known until it is
+written. Matched against every edit below it, one busy folder held a whole kind of work: with 78 drafts
+open, 39 had an edit somewhere under `src/systems/ability_mechanics/`, so every spell task naming that
+folder waited, though git conflicts only where two branches change one file.
+
+Measured on the 46 of those drafts that merged cleanly into `main`: of the 190 pairs that both edit that
+folder, 5 conflicted inside it. Waiting on 39 branches to avoid a one-in-forty conflict costs more than
+the rebase does, and the clean-merge gate already gives that rebase to a Worker. A file the task does
+name still holds at two writers.
+
 ## Registry files
 
 Some files are long lists of independent definitions, such as an enum with one variant per rule.
