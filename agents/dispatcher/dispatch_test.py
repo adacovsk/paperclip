@@ -891,6 +891,15 @@ class ReleaseHolds(unittest.TestCase):
         self.assertEqual(dispatch.release_holds(api, {"task/AA-7": "a" * 40}), 1)
         self.assertIn("AA-7 has opened its PR", api.writes[0][2])
 
+    def test_a_standing_hold_on_a_folder_is_released_and_one_on_a_file_waits(self):
+        api = self.Api({
+            "1": hold("until_pr", "AA-7", note="`src/systems/ability_mechanics/` has 39 live writers"),
+            "2": hold("until_pr", "AA-7", note="`src/systems/foo.rs` has 2 live writers"),
+        })
+        self.assertEqual(dispatch.release_holds(api, {}), 1)
+        self.assertEqual([w[0] for w in api.writes], ["AA-1"])
+        self.assertTrue(api.writes[0][2].startswith("Released: a folder's writers no longer hold a task."))
+
     def test_a_re_hold_on_a_closed_blocker_is_released_whoever_wrote_it(self):
         api = self.Api({"1": hold("until_pr", "AA-7", note="3 live writers", reheld=True)}, {"AA-7": "done"})
         self.assertEqual(dispatch.release_holds(api, {}), 1)

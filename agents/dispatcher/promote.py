@@ -15,8 +15,8 @@ on evidence a script can read:
   split                  a file split while too many unlanded branches edit that file
                          -> hold until the oldest of them merges
   contention             a path at `writer_threshold` in-flight writers -> hold until
-                         one of them opens its PR; a file a branch adds and the
-                         project's registry files have no writers
+                         one of them opens its PR; a folder, a file a branch
+                         adds and the project's registry files have no writers
 
 Then the Coordinator's write order: allocate and verify the worktree, PATCH the
 `worktree:` line and status, and set the Worker assignee last, because the
@@ -131,9 +131,24 @@ def touches(token: str, path: str) -> bool:
     return "/" not in token and path.endswith("/" + token)
 
 
-def too_broad(token: str) -> bool:
-    """A directory near the root (`src/`, `src/components/`) names most of the tree, not an edit surface."""
-    return not _PATH_EXT.search(token) and len([p for p in token.split("/") if p]) < 3
+def is_folder(token: str) -> bool:
+    """Whether a path token names a folder: it says where the work goes, not which file it edits.
+
+    Two branches in one folder conflict only where they change one file, so a folder has no
+    writers. Counted, `src/systems/ability_mechanics/` held every spell task that named it
+    behind every branch with an edit anywhere below it. Rationale: contended-edit-surface.md.
+    """
+    return token.endswith("/") or "." not in token.rsplit("/", 1)[-1]
+
+
+#: The note `judge` wrote on a hold for a folder, back when folders had writers.
+_FOLDER_HOLD = re.compile(r"^`?([^`\s]+)`? has \d+ live writers\b")
+
+
+def held_on_folder(hold: dict) -> bool:
+    """Whether a standing hold rests only on a folder's writers, which no longer hold anything."""
+    m = _FOLDER_HOLD.match(hold.get("note") or "")
+    return hold.get("kind") == "until_pr" and not hold.get("reheld") and bool(m) and is_folder(m[1])
 
 
 def writers(token: str, files: dict[str, set[str] | list[str]]) -> list[str]:
@@ -219,7 +234,7 @@ def judge(issue: dict, body: str, board: Board, claims: tuple[int, str],
             )
 
     for token in candidate_paths(body):
-        if too_broad(token):
+        if is_folder(token):
             continue
         live = [i for i in writers(token, board.in_flight) if i != issue["identifier"] and i not in ancestors]
         if len(live) >= board.writer_threshold:

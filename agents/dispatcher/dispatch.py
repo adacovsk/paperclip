@@ -3044,6 +3044,8 @@ def release_holds(api: Api, pr_heads: dict[str, str], agents: dict | None = None
                     blockers[blocker_id] = None
         re_held = bool(hold.get("reheld"))
         why = hold_release(blocker_ids, kind, blockers, pr_open, re_held)
+        if not why and promotion.held_on_folder(hold):
+            why = "a folder's writers no longer hold a task"
         if not why:
             # A re-hold whose blocker has its PR open waits for the merge. Not
             # released -- the re-hold may be a deliberate correction -- but
