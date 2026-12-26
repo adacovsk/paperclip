@@ -40,6 +40,8 @@ SECTION = re.compile(r"^### (\d+(?:\.\d+)+)\b.*?(?=^#{1,3} |\Z)", re.M | re.S)
 CLAIMED = re.compile(r"claimed:\s*([A-Z][A-Z0-9]*-\d+)")
 ISSUE = re.compile(r"(?<![\w/#])#(\d+)\b")
 MERGE = re.compile(r"Merge pull request #(\d+) from [^/\s]+/(\S+)")
+#: The operator's merge script writes the PR title into the subject and names no branch.
+OP_MERGE = re.compile(r"Merge #(\d+): (.*)")
 #: A front worked in slices says so, or owns an allowlist that drains file by file.
 SLICED = re.compile(r"\bslices?\b|<!-- owns:", re.I)
 NEXT = re.compile(r"\bnext\b", re.I)
@@ -86,6 +88,8 @@ def merges(log: str) -> list[dict]:
         m = MERGE.match(subject)
         if m and not m.group(2).startswith(OWN_BRANCHES):
             out.append({"pr": int(m.group(1)), "branch": m.group(2), "title": (body.splitlines() or [""])[0]})
+        elif op := OP_MERGE.match(subject):
+            out.append({"pr": int(op.group(1)), "branch": "", "title": op.group(2)})
     return out
 
 
