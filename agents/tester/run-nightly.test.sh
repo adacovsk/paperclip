@@ -21,10 +21,16 @@ mkdir -p "$HOME" "$DIR/bin"
 stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$1"; chmod +x "$1"; }
 stub "$DIR/bin/sccache" 'exit 0'
 stub "$DIR/bin/rustc" 'echo /nowhere'
+stub "$DIR/bin/cargo-llvm-cov" 'exit 0'
+stub "$DIR/bin/pixi" '[ "$1" = run ] && [ "$2" = tester-nightly-coverage ] || exit 1
+NIGHTLY_SCHEMA_REGEN=1 cargo llvm-cov --no-default-features --workspace --summary-only'
 stub "$DIR/bin/gh" 'exit 0'
 stub "$DIR/game-binary" 'ls saves/characters/*.json >/dev/null 2>&1 && [ -d assets ] && [ -d scripts ] && exit 0
 echo "ERROR game: no character to play"; exit 1'
-stub "$DIR/bin/cargo" "[ \"\$1\" = build ] && mkdir -p target/debug && cp $DIR/game-binary \"target/debug/\${@: -1}\"; exit 0"
+export CARGO_CALLS="$DIR/cargo-calls"
+stub "$DIR/bin/cargo" "printf '%s|%s\\n' \"\${NIGHTLY_SCHEMA_REGEN:-}\" \"\$*\" >> '$CARGO_CALLS'
+[ \"\$1\" = build ] && mkdir -p target/debug && cp $DIR/game-binary \"target/debug/\${@: -1}\"
+exit 0"
 export PATH="$DIR/bin:$PATH"
 
 # The game's repository, and the checkout this check runs from; each with an origin.
@@ -48,6 +54,7 @@ check "scenario" "$(result 'r["stages"]["scenario-basic"]["exit"]')" 0
 check "no failures" "$(result 'r["headless_failures"]')" "[]"
 check "the check is current" "$(result 'r["behind"]')" "[]"
 check "main is green" "$(cat "$XDG_CACHE_HOME/paperclip-tester/last-green")" "$(git -C "$DIR/game" rev-parse HEAD)"
+check "one coverage invocation checks schemas" "$(grep -Fxc '1|llvm-cov --no-default-features --workspace --summary-only' "$CARGO_CALLS")" 1
 
 echo "a character the check cannot supply is its own fault, not the game's"
 rm "$XDG_CACHE_HOME/paperclip-tester/last-green"
