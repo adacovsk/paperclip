@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The nightly check of origin/main: clippy -D warnings in both feature sets,
-# every test target, then the real game booted headless and each console
-# scenario driven through it. Records each stage's verdict as JSON, then wakes the Tester
-# to report them.
+# every test target with coverage and schema freshness, then the real game
+# booted headless and each console scenario driven through it. Records each
+# stage's verdict as JSON, then wakes the Tester to report them.
 #
 # Runs DETACHED. The Tester launches it and ends its run; this script wakes the
 # Tester again when the result is on disk. A run that watched the build instead
@@ -43,17 +43,14 @@ HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SEM="$HERE/../architect/cargo-sem.sh"
 DEPLOY_BRANCH="${PAPERCLIP_DEPLOY_BRANCH:-master}"
 
-#: name | extra cargo-sem env | cargo command. The two clippy spellings are
-#: pixi.toml's `clippy-default` and `clippy-ci`, so a red stage reproduces with
-#: one `pixi run`. Default-feature clippy runs first and the test build follows
-#: it, so the two default-feature stages share dependency artifacts; the
-#: `--no-default-features` stage rebuilds dependencies, so it goes last. The test
-#: stage takes CGU_DIV=2 like the Architect's, whose memory figures
-#: cargo-sem.sh's slot count is derived from. `--timings` makes the test build
-#: report its time per compile unit; it changes no artifact and no verdict.
+#: name | extra cargo-sem env | cargo command. Coverage and schema freshness
+#: share one instrumented workspace test invocation; the schema test is opt-in
+#: so ordinary test runs do not generate or compare schemas. The coverage stage
+#: takes CGU_DIV=2 like the Architect's, whose memory figures cargo-sem.sh's slot
+#: count is derived from. The no-default-features clippy stage goes last.
 STAGES=(
   "clippy-default||cargo clippy --all-targets -- -D warnings -A dead-code"
-  "test|CARGO_SEM_CGU_DIV=2|cargo test --tests --no-fail-fast --timings"
+  "test|CARGO_SEM_CGU_DIV=2|pixi run tester-nightly-coverage"
   "clippy-no-default-features||cargo clippy --no-default-features --all-targets -- -D warnings -A dead-code"
 )
 #: The headless runs, `name|game arguments`; filled once the checkout exists.
@@ -148,8 +145,9 @@ trap 'echo "KILLED: took a signal before every stage reported" >> "$STATE/log"; 
 . "$HOME/.cargo/env" 2>/dev/null || true
 export PATH="$HOME/.local/bin:$PATH"
 unset CARGO_TARGET_DIR
-command -v cargo >/dev/null && command -v sccache >/dev/null \
-  || { echo "ENV BROKEN: cargo/sccache not on PATH" >> "$STATE/log"; finish 96; exit 96; }
+command -v cargo >/dev/null && command -v cargo-llvm-cov >/dev/null \
+  && command -v pixi >/dev/null && command -v sccache >/dev/null \
+  || { echo "ENV BROKEN: cargo/cargo-llvm-cov/pixi/sccache not on PATH" >> "$STATE/log"; finish 96; exit 96; }
 
 git -C "$PROJECT" fetch -q origin main \
   || { echo "STALE BASE: git fetch origin main failed" >> "$STATE/log"; finish 98; exit 98; }
@@ -168,7 +166,7 @@ SHA="$(git -C "$WT" rev-parse HEAD)"
 git -C "$HERE" fetch -q origin "$DEPLOY_BRANCH" 2>/dev/null \
   && git -C "$HERE" log --no-merges --format='%h %s' "HEAD..origin/$DEPLOY_BRANCH" -- . > "$STATE/behind"
 echo "tester: origin/main at $SHA" >> "$STATE/log"
-post_status "$SHA" pending "nightly clippy x2 + tests + headless running"
+post_status "$SHA" pending "nightly clippy x2 + test/coverage/schema + headless running"
 cd "$WT" || { finish 97; exit 97; }
 sccache --start-server >/dev/null 2>&1 || true
 
