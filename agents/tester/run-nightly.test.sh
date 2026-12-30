@@ -29,6 +29,23 @@ stub "$DIR/game-binary" 'ls saves/characters/*.json >/dev/null 2>&1 && [ -d asse
 echo "ERROR game: no character to play"; exit 1'
 export CARGO_CALLS="$DIR/cargo-calls"
 stub "$DIR/bin/cargo" "printf '%s|%s\\n' \"\${NIGHTLY_SCHEMA_REGEN:-}\" \"\$*\" >> '$CARGO_CALLS'
+if [ \"\$1\" = llvm-cov ] && [ \"\${FAIL_SCHEMA_CHECK:-0}\" = 1 ]; then
+  cat <<'LOG'
+     Running unittests src/bin/generate_schemas.rs (target/debug/deps/generate_schemas-abc)
+test regenerate_schemas_when_requested ... FAILED
+
+failures:
+---- regenerate_schemas_when_requested stdout ----
+thread 'regenerate_schemas_when_requested' panicked at src/bin/generate_schemas.rs:343:9:
+generated schemas differ from committed files: schema-a.json
+
+failures:
+    regenerate_schemas_when_requested
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+LOG
+  exit 101
+fi
 [ \"\$1\" = build ] && mkdir -p target/debug && cp $DIR/game-binary \"target/debug/\${@: -1}\"
 exit 0"
 export PATH="$DIR/bin:$PATH"
@@ -71,6 +88,11 @@ echo >> agents/tester/run-nightly.sh; push "Repair the check"
 echo x > agents/architect/x; push "Something else"
 run
 check "behind" "$(result '[b.split(" ", 1)[1] for b in r["behind"]]')" "['Repair the check']"
+
+echo "schema drift is reported as a failing test"
+FAIL_SCHEMA_CHECK=1 run
+check "schema verifier is a test finding" "$(result '[(f["target"], f["test"]) for f in r["stages"]["test"]["failed"]]')" "[('generate_schemas', 'regenerate_schemas_when_requested')]"
+check "schema filename is in the failure output" "$(result '"schema-a.json" in r["stages"]["test"]["failed"][0]["output"]')" True
 
 echo; echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
