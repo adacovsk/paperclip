@@ -1009,6 +1009,29 @@ t0="$(date +%s)"; CLOUD_VERIFY_LAUNCH_SPACING=2 "$CV" launch AA-42 task/AA-42 >/
 check "a launch right after another waits out the spacing" "$([ $(( $(date +%s) - t0 )) -ge 1 ] && echo waited || echo immediate)" waited
 rm -f "$CLOUD_VERIFY_DIR"/AA-42.*
 
+echo "launch order:"
+cat > "$BIN/script" <<EOF
+#!/usr/bin/env bash
+grep -oE 'AA-5[0-9]' <<< "\$*" | head -1 >> "$DIR/order"; echo "View: .../session_01ABCDEFGH?from=cli"
+EOF
+chmod +x "$BIN/script"
+Q="$CLOUD_VERIFY_DIR/.launch-queue"
+queued() { local i; for i in $(seq 50); do [ "$(ls "$Q" | wc -l)" -ge "$1" ] && return; sleep 0.1; done; }
+mkdir -p "$Q"; : > "$Q/0-1.dead"
+echo 1 > "$CLOUD_VERIFY_DIR/AA-53.freshness"; : > "$CLOUD_VERIFY_DIR/AA-54.cloud.main-repair"
+( exec 9>"$CLOUD_VERIFY_DIR/.launch.lock"; flock 9; : > "$DIR/held"; while [ ! -e "$DIR/go" ]; do sleep 0.1; done ) &
+while [ ! -e "$DIR/held" ]; do sleep 0.1; done
+# AA-51 is next and already at the lock; the rest arrive while it waits there.
+n=1
+for t in 51 52 53 54 55; do
+  CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
+  queued $n; n=$((n + 1)); sleep 0.2
+done
+: > "$DIR/go"; wait
+check "re-checks and main-repairs go before first builds, oldest first" "$(tr '\n' ' ' < "$DIR/order")" "AA-51 AA-53 AA-54 AA-52 AA-55 "
+check "no ticket is left behind, a dead watcher's included" "$(ls -A "$Q" | wc -l | tr -d ' ')" 0
+rm -f "$CLOUD_VERIFY_DIR"/AA-5[0-9].*
+
 echo "the prompt says how to wait:"
 cat > "$BIN/script" <<EOF
 #!/usr/bin/env bash
