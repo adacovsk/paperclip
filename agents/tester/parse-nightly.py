@@ -22,6 +22,8 @@ CLIPPY_STAGES = ("clippy-default", "clippy-no-default-features")
 TEST_STAGE = "test"
 #: Builds the game binary the headless runs execute; a compile, read like clippy.
 BUILD_STAGE = "game-build"
+#: The project's speed check of tonight's build against an older one. Its log is its report.
+SPEED_STAGE = "speed"
 #: Stage-name prefixes of the headless game runs; `run-nightly.sh` adds one
 #: `scenario-<name>` stage per scenario file, so they are discovered, not listed.
 HEADLESS_PREFIXES = ("smoke", "scenario-")
@@ -199,6 +201,8 @@ def stage(state: Path, name: str) -> dict:
     lines = COLOUR.sub("", log).splitlines()
     errors = [d for d in diagnostics(lines) if d["level"] == "error"]
     out: dict = {"exit": rc, "ran": True}
+    if name == SPEED_STAGE:
+        return out | {"report": lines[-60:]}
     if name.startswith(HEADLESS_PREFIXES):
         # The game binary exits 101 on a panic, the same status cargo test uses
         # for a red test, so every non-zero exit here is a finding with a cause.
@@ -275,7 +279,7 @@ def main() -> int:
     run_exit = int(run_exit_file.read_text().strip()) if run_exit_file.is_file() else 99
     run_log = state / "log"
     behind = state / "behind"
-    stages = {name: stage(state, name) for name in (*CLIPPY_STAGES, TEST_STAGE, BUILD_STAGE, *headless_stages(state))}
+    stages = {name: stage(state, name) for name in (*CLIPPY_STAGES, TEST_STAGE, BUILD_STAGE, *headless_stages(state), SPEED_STAGE)}
     json.dump(
         {
             "sha": sha or None,
