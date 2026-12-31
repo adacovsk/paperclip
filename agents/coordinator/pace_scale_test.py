@@ -42,7 +42,7 @@ class FollowsTheGate(unittest.TestCase):
         self.assertFalse(k["open"])
         self.assertEqual(k["promote_slots"], 0)
         self.assertEqual(k["planner_floor"], 0)
-        self.assertEqual(k["worker_slots"], 12)
+        self.assertEqual(k["worker_slots"], 6)
 
     def test_unreadable_usage_closes_like_the_gate(self):
         self.assertFalse(run("not json")["open"])

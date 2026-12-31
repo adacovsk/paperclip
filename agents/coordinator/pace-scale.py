@@ -3,8 +3,8 @@
 
 Prints one JSON object:
 
-    {"open": true, "worker_slots": 12, "reviewer_slots": 10,
-     "writer_threshold": 2, "planner_floor": 40, "promote_slots": 12,
+    {"open": true, "worker_slots": 6, "reviewer_slots": 10,
+     "writer_threshold": 2, "planner_floor": 40, "promote_slots": 6,
      "why": "..."}
 
     --apply   also PATCH the Worker's and Reviewer's
@@ -33,8 +33,9 @@ rebase lane's, and their cost is quota, which the gate already bounds. Do not
 re-add a usage, session or stock threshold here; change `cloud-pace.py`'s
 ceiling instead.
 
-Worker slots stop at 12. Workers run the pytest guard suites on this 4-core
-box, so past that, more concurrency only slows every run. The writer threshold
+Worker slots stop at 6, by the operator's choice. Workers run the pytest guard
+suites on the machine the operator also works on, and those suites queue for
+two verify slots, so more Workers mostly lengthen that queue. The writer threshold
 is the contention hold's own two writers, not a quota knob: past two, concurrent
 edits to one file finish later than sequential ones (see the Coordinator's
 contention-hold rationale). Reviewer slots sit at
@@ -55,7 +56,7 @@ _spec = importlib.util.spec_from_file_location(
 cloud_pace = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cloud_pace)
 
-WORKER_SLOTS = 12
+WORKER_SLOTS = 6
 REVIEWER_SLOTS = 10
 WRITER_THRESHOLD = 2
 PLANNER_FLOOR = 40
