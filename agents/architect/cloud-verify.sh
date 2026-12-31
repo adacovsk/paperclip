@@ -365,7 +365,7 @@ cmd_launch() {
   [ -f "$STATE_DIR/$task.cloud.wide" ] && wide=1
   prior="$(cat "$STATE_DIR/$task.cloud.prior-rejection" 2>/dev/null)"
   [ -f "$STATE_DIR/$task.cloud.resolve" ] && { resolve=1; effort="$RESOLVE_EFFORT"; }
-  space_launch
+  space_launch "$task"
   out="$(script -qec "claude --model $(model_for "$task") --effort $effort --cloud $(printf '%q' "$(verify_prompt "$task" "$head" "$ref" "${CLOUD_VERIFY_FIX_CAP:-3}" "$repair" "$resolve" "$wide" "$prior")")" /dev/null 2>&1)"
   sid="$(printf '%s' "$out" | sed -n 's/.*\(session_[A-Za-z0-9]\{8,\}\).*/\1/p' | head -1)"
   [ -n "$sid" ] || { printf '%s\n' "$out" >&2; die "no session id in launch output"; }
@@ -383,16 +383,53 @@ field() { printf '%s\n' "$1" | sed -n "s/^$2: *//p" | head -1; }
 # Hold launches LAUNCH_SPACING seconds apart across every watcher on this box.
 # The lock is released before the launch itself, so a slow launch never blocks
 # the next one for longer than the spacing.
+#
+# RE-CHECKS GO FIRST. `<task>.freshness` marks a build that already passed and is
+# out again because main moved (relaunch-verify.sh). In one line with everything
+# else it waited behind every branch never built, and the longer it waited the
+# likelier main was to move under it again: with sixty first builds in line, four
+# passed branches had not been relaunched after 50 minutes. A main-repair is in
+# the same class, since the builds held for a red main wait on it. First builds
+# are not starved: FRESHNESS_CAP bounds the re-checks of a task. Within a class
+# the oldest goes first.
+#
+# Each waiter holds a ticket in .launch-queue, named by class and arrival time and
+# flocked on fd 8, as in verify-sem.sh. A ticket nobody has locked belongs to a
+# dead watcher, and whoever meets it removes it.
 space_launch() {
-  local stamp="$STATE_DIR/.last-launch" last now wait
-  mkdir -p "$STATE_DIR"
+  local task="$1" stamp="$STATE_DIR/.last-launch" queue="$STATE_DIR/.launch-queue" last now wait t ticket="" class=1
+  if [ -s "$STATE_DIR/$task.freshness" ] || [ -f "$STATE_DIR/$task.cloud.main-repair" ]; then class=0; fi
+  # Locked under a hidden name, then moved into view: a ticket is never visible
+  # unlocked while its owner lives. No ticket means no order, not no launch.
+  if mkdir -p "$queue" 2>/dev/null; then
+    t="$queue/.$BASHPID"
+    if exec 8>"$t" && flock -n 8 2>/dev/null; then
+      ticket="$queue/$class-$(date +%s%N).$BASHPID"
+      mv "$t" "$ticket" 2>/dev/null || ticket=""
+    fi
+  fi
+  while [ -n "$ticket" ] && ! first_in_line "$queue" "$ticket"; do sleep "${CLOUD_VERIFY_QUEUE_POLL:-3}"; done
   exec 9>"$STATE_DIR/.launch.lock"
   flock 9 2>/dev/null || true
   last="$(cat "$stamp" 2>/dev/null || echo 0)"; now="$(date +%s)"
   wait=$((last + LAUNCH_SPACING - now))
   [ "$wait" -gt 0 ] && sleep "$wait"
   date +%s > "$stamp"
-  exec 9>&-
+  # The ticket goes with the lock, so the next in line is chosen when a launch is
+  # free to go and not up to a whole spacing earlier.
+  [ -z "$ticket" ] || rm -f "$ticket"
+  exec 8>&- 9>&-
+}
+
+# Whether <ticket> is the first live one in <queue>, clearing dead ones ahead of it.
+first_in_line() {
+  local t
+  for t in "$1"/*; do
+    [ "$t" = "$2" ] && return 0
+    [ -e "$t" ] || continue
+    if flock -n "$t" true 2>/dev/null; then rm -f "$t"; else return 1; fi
+  done
+  return 0
 }
 
 # Whether the launched session's sandbox came up, from its event log:
