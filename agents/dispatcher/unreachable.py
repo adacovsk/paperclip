@@ -34,6 +34,11 @@ REFUSALS_FILE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) /
 REFUSAL_KEEP_SECONDS = 24 * 3600
 
 
+#: A step or item that took at least this long is named in the log, so a sweep killed at
+#: its timeout says where the time went.
+SLOW_SECONDS = 15
+
+
 class ApiUnreachable(Exception):
     """The request got no HTTP answer: timeout, refused or dropped connection."""
 
@@ -74,11 +79,16 @@ class skip_unreachable:  # noqa: N801 - used as a statement: `with skip_unreacha
     def __init__(self, what: str):
         self.what = what
         self.skipped = False
+        self.started = time.monotonic()
 
     def __enter__(self) -> "skip_unreachable":
+        self.started = time.monotonic()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
+        took = time.monotonic() - self.started
+        if took >= SLOW_SECONDS:
+            print(f"slow    {self.what}: {took:.0f}s", flush=True)
         if exc_type is None:
             return False
         if issubclass(exc_type, ApiUnreachable):

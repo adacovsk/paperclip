@@ -187,8 +187,8 @@ fi
 # A gate that does run here draws on its own slot pool. The shared pool exists to
 # bound machine load, and Workers' and the Planner's self-checks fill it; a landing
 # is the step a merge waits on, so it queues only behind other landings. Both the
-# explicit gate (verify-sem.sh) and the project's own script under the pre-push hook
-# read these two names, and the push hook inherits them through git and pixi.
+# explicit gate and the push that runs the hook go through verify-sem.sh, which holds
+# the slot for the whole command, so the project's own script does not queue again.
 head="$(git rev-parse HEAD)"
 hook="$(git rev-parse --git-path hooks/pre-push)"
 export VERIFY_SEM_DIR="${LAND_SEM_DIR:-/tmp/verify-sem-$(id -u)-land}" VERIFY_SEM_SLOTS="${LAND_SEM_SLOTS:-1}"
@@ -198,7 +198,7 @@ if [ -n "$cloud_gate" ]; then
   note="${note:+$note; }landing gate: scripts/verify.sh green in the cloud verify"
 elif [ -x "$hook" ] && grep -q 'run -e dev verify' "$hook" \
    && [ "$(git ls-remote origin "refs/heads/$branch" | cut -f1)" != "$head" ]; then
-  git push -u origin "$branch" > "$S/$task.land-gate.log" 2>&1 \
+  "$HERE/verify-sem.sh" git push -u origin "$branch" > "$S/$task.land-gate.log" 2>&1 \
     || { grep -q 'pre-push: verification failed' "$S/$task.land-gate.log" \
            && model "LANDING GATE FAILED: the pre-push verify is red on $branch (output in $task.land-gate.log)"
          model "push of $branch was rejected (output in $task.land-gate.log)"; }

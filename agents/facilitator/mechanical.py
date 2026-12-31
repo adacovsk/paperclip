@@ -1055,11 +1055,12 @@ def sweep(api, project: Path, open_heads: set[str] | None, roster: list[dict], q
     if open_heads is not None and now - previous.get("branchesAt", 0) >= BRANCH_SCAN_SECONDS:
         merged, branches_at = merged_branches(project, open_heads, api.dry_run, now), now
         stranded = stranded_branches(project, api.dry_run, now, lambda ident: task_status(api, ident))
-        main_nightly = nightly(project, now, api.dry_run)
     else:
         merged, branches_at = previous.get("branchesOnMain", []), previous.get("branchesAt", 0)
         stranded = previous.get("strandedPushed", [])
-        main_nightly = previous.get("nightly") or nightly(project, now, api.dry_run)
+    # Not on the branch clock: it is one log and one query, and a carried reading showed a
+    # red main as still in flight for hours, with its age and `stale` frozen too.
+    main_nightly = nightly(project, now, api.dry_run)
 
     names = {a["id"]: a["name"] for a in roster}
     digest = run_digest(runs, names, now)

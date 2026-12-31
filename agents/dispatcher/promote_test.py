@@ -6,7 +6,9 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 _spec = importlib.util.spec_from_file_location("promote", Path(__file__).with_name("promote.py"))
 promote = importlib.util.module_from_spec(_spec)
@@ -54,6 +56,58 @@ class Parsing(unittest.TestCase):
         self.assertTrue(promote.touches("types.rs", "src/resources/ability_data/types.rs"))
         self.assertTrue(promote.touches("src/components/", "src/components/health.rs"))
         self.assertFalse(promote.touches("src/a.rs", "src/ab.rs"))
+
+
+class Claims(unittest.TestCase):
+    """The claims check reads one listing, and agrees with section-claims.py."""
+
+    LISTING = [
+        {"id": "a", "identifier": "AA-2", "status": "in_progress", "title": "§4.983 — Add another thing"},
+        {"id": "b", "identifier": "AA-3", "status": "cancelled", "title": "§4.983 — Add a thing"},
+        {"id": "c", "identifier": "AA-4", "status": "backlog", "title": "Verify: AA-2 §4.983"},
+    ]
+
+    def test_a_live_task_on_the_section_is_a_claim_in_the_scripts_own_format(self):
+        code, out = promote.run_claims(task(), BODY, self.LISTING)
+        self.assertEqual((code, out), (1, "AA-2\tin_progress\tnames §4.983\t§4.983 — Add another thing\n"))
+
+    def test_the_candidate_does_not_claim_against_itself(self):
+        self.assertEqual(promote.run_claims(task(ident="AA-2"), BODY, self.LISTING), (0, ""))
+
+    def test_no_section_is_no_claim(self):
+        self.assertEqual(promote.run_claims(task(title="Tidy"), "", self.LISTING), (0, ""))
+
+
+class TaskStatus(unittest.TestCase):
+    def test_it_is_read_by_identifier_and_a_missing_task_is_none(self):
+        paths = []
+
+        def get(path):
+            paths.append(path)
+            if path.endswith("AA-9"):
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+            return {"status": "done"}
+
+        api, cache = types.SimpleNamespace(get=get), {}
+        self.assertEqual([promote.task_status(api, i, cache) for i in ("AA-8", "AA-9", "AA-8")], ["done", None, "done"])
+        self.assertEqual(paths, ["/issues/AA-8", "/issues/AA-9"])
+
+
+class RunTimeBudget(unittest.TestCase):
+    def test_no_candidate_is_judged_past_the_stop_time(self):
+        read = []
+        api = types.SimpleNamespace(
+            dry_run=True,
+            get=lambda path: [{"name": "Worker", "runtimeConfig": {"heartbeat": {"maxConcurrentRuns": 5}}}]
+            if path == "/agents" else read.append(path),
+            issues=lambda **q: [{"id": "u", "identifier": "AA-1", "title": "t", "createdAt": "1"}]
+            if q.get("status") == "backlog" else [],
+        )
+        with mock.patch.object(promote, "pace", return_value={"promote_slots": 5}), \
+                mock.patch.object(promote, "git", return_value=""), \
+                mock.patch.object(promote, "read_board", return_value=Board()):
+            self.assertEqual(promote.promote(api, {"Worker": "w"}, Path("."), {}, stop_at=0.0), (0, 0))
+        self.assertEqual(read, [])
 
 
 class Judge(unittest.TestCase):

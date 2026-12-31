@@ -73,6 +73,12 @@ check "markers written after the pass count again" "$([ -f "$S/.main-red" ] && e
 echo "never stuck:"
 reset; red T-1 "$C"; red T-2 "$C"; gate check T-9; check "held while main stands still" "$RC" 3
 at $((NOW + 21700)) check T-9;                 check "a probe goes after the longest wait" "$RC" 0
+at $((NOW + 22200)) check T-10;                check "a new probe has time to start its watcher" "$RC" 3
+echo $$ > "$S/T-9.pid"
+at $((NOW + 22400)) check T-10;                check "a watched probe keeps the slot" "$RC" 3
+echo 999999999 > "$S/T-9.pid"; cp "$S/.main-probe" "$D/probe"
+at $((NOW + 22400)) check T-10;                check "a probe nothing is watching frees it" "$RC" 0
+cp "$D/probe" "$S/.main-probe"; echo $$ > "$S/T-9.pid"
 echo 1 > "$S/T-9.exit"; touch -d "@$((NOW + 25000))" "$S/T-9.exit"
 at $((NOW + 25100)) check T-10;                check "its result waits for the Architect to judge it" "$RC" 3
 at $((NOW + 27000)) check T-10;                check "a probe red on its own errors frees the slot" "$RC" 0
