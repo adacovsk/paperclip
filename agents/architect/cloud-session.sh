@@ -4,6 +4,11 @@
 #
 # Usage:  cloud-session.sh GET|DELETE|EVENTS <session_id>
 #         cloud-session.sh LIST            # every session, all pages, one JSON array
+#         cloud-session.sh LIVE            # how many sessions hold a container
+#
+# LIVE counts connected sessions, whoever started them: the account's container
+# limit does. It reads newest first and stops at the first page with none
+# connected, because a full LIST takes the better part of a minute.
 #
 # EVENTS reads the session's event log, which is the only place a sandbox that
 # never came up says so: the session itself still reads as idle.
@@ -16,12 +21,12 @@
 # separately with `git push origin --delete cloud-verify/<task>/<sha>`.
 set -euo pipefail
 
-method="${1:?GET|DELETE|EVENTS|LIST}"
+method="${1:?GET|DELETE|EVENTS|LIST|LIVE}"
 case "$method" in
   GET|DELETE) path="${2:?session id}" ;;
   EVENTS) method=GET; path="${2:?session id}/events?limit=1000" ;;
-  LIST) ;;
-  *) echo "usage: $0 GET|DELETE|EVENTS <session_id> | LIST" >&2; exit 2 ;;
+  LIST|LIVE) ;;
+  *) echo "usage: $0 GET|DELETE|EVENTS <session_id> | LIST | LIVE" >&2; exit 2 ;;
 esac
 
 token="$(python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.claude/.credentials.json')))['claudeAiOauth']['accessToken'])")"
@@ -34,6 +39,22 @@ api() {
     -H "x-organization-uuid: $org"
 }
 
+if [ "$method" = LIVE ]; then
+  after="" total=0
+  while :; do
+    page="$(api GET "${after:+?after_id=$after}")"
+    counted="$(printf '%s' "$page" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print(sum(s.get("connection_status") == "connected" for s in d["data"]),
+      "1" if d.get("has_more") else "0", d.get("last_id") or "")')"
+    read -r n more after <<< "$counted"
+    total=$((total + n))
+    [ "$n" -gt 0 ] && [ "$more" = 1 ] && [ -n "$after" ] || break
+  done
+  echo "$total"
+  exit 0
+fi
 if [ "$method" != LIST ]; then
   api "$method" "/$path"
   echo
