@@ -18,7 +18,7 @@ export CLOUD_VERIFY_DIR="$DIR/state"; mkdir -p "$CLOUD_VERIFY_DIR"
 export PATH="$BIN:$PATH"
 # Never space launches under test, and never let poll reach the real sessions
 # API: the default session stub reports an empty event log, i.e. "pending".
-export CLOUD_VERIFY_LAUNCH_SPACING=0 CLOUD_VERIFY_START_BACKOFF=0
+export CLOUD_VERIFY_LAUNCH_SPACING=0 CLOUD_VERIFY_START_BACKOFF=0 CLOUD_VERIFY_SLOT_POLL=0.1
 # The draft opener talks to GitHub; record the calls instead.
 printf '#!/usr/bin/env bash\necho "$*" >> %s\n' "$DIR/open-draft.log" > "$BIN/open-draft"; chmod +x "$BIN/open-draft"
 export CLOUD_VERIFY_OPEN_DRAFT="$BIN/open-draft"
@@ -27,6 +27,9 @@ export CLOUD_SESSION="$BIN/session-default"
 # launch-gate.sh has its own test, and would read the real usage meter here.
 printf '#!/usr/bin/env bash\necho "$*" >> %s\n' "$DIR/gate.log" > "$BIN/gate-open"; chmod +x "$BIN/gate-open"
 export CLOUD_VERIFY_GATE="$BIN/gate-open"
+# Acceptance waits for a landing slot; the real pool would hold this suite behind
+# every landing on the machine.
+export ACCEPT_SEM_DIR="$DIR/accept-sem"; mkdir -p "$ACCEPT_SEM_DIR"
 
 trap 'rm -rf "$DIR"' EXIT
 PASS=0; FAIL=0
@@ -896,6 +899,8 @@ EOF
 seed_state AA-40 "refs/heads/cloud-verify/AA-40/bbb222" "$NOW"; echo session_y > "$CLOUD_VERIFY_DIR/AA-40.cloud.session"
 make_git ""
 events provision failed rate_limited
+"$CV" poll AA-40 >/dev/null 2>&1;              check "refused a container -> 91"          "$?" 91
+events provision failed internal
 "$CV" poll AA-40 >/dev/null 2>&1;              check "provision failed -> 92"             "$?" 92
 events provision started
 "$CV" poll AA-40 >/dev/null 2>&1;              check "still provisioning -> 75"           "$?" 75
@@ -924,12 +929,37 @@ cat > "$BIN/script" <<EOF
 echo x >> "$DIR/launches"; echo "View: .../session_01ABCDEFGH?from=cli"
 EOF
 chmod +x "$BIN/script"
-events provision failed rate_limited; rm -f "$DIR/launches" "$CLOUD_VERIFY_DIR/AA-41.exit"
+events provision failed internal; rm -f "$DIR/launches" "$CLOUD_VERIFY_DIR/AA-41.exit"
 CLOUD_VERIFY_START_RETRIES=2 "$CV" watch AA-41 task/AA-41 >/dev/null 2>&1
 check "retries exhausted -> .exit=99"  "$(cat "$CLOUD_VERIFY_DIR/AA-41.exit" 2>/dev/null)" 99
 check "  ...launched 1 + 2 retries"    "$(wc -l < "$DIR/launches" 2>/dev/null | tr -d ' ')" 3
 check "  ...each dead session deleted" "$(grep -c '^DELETE session_01ABCDEFGH$' "$DIR/session.calls" 2>/dev/null)" 2
 rm -f "$CLOUD_VERIFY_DIR"/AA-41.* "$DIR/launches"
+
+echo "a full account queues a launch, and never fails it:"
+# Refused five times, more than START_RETRIES, then its sandbox comes up.
+cat > "$BIN/session" <<EOF
+#!/usr/bin/env bash
+echo "\$1 \$2" >> "$DIR/session.calls"
+[ "\$1" = EVENTS ] || exit 0
+if [ "\$(wc -l < "$DIR/launches")" -le 5 ]; then step=provision status=failed; else step=start_cc status=completed; fi
+echo '{"data":[{"type":"env_manager_log","data":{"extra":{"step_id":"'\$step'","step_status":"'\$status'","provision_error_category":"rate_limited"}}}]}'
+EOF
+rm -f "$DIR/launches" "$DIR/session.calls"
+CLOUD_VERIFY_START_RETRIES=2 CLOUD_VERIFY_POLL=0 CLOUD_VERIFY_MAX_POLLS=2 "$CV" watch AA-44 task/AA-44 >/dev/null 2>&1
+check "refusals do not use up the retries" "$(wc -l < "$DIR/launches" | tr -d ' ')" 6
+check "  ...and the session that came up is watched" "$([ -f "$CLOUD_VERIFY_DIR/AA-44.cloud.started" ] && echo yes || echo no)" yes
+check "  ...each refused session deleted" "$(grep -c '^DELETE session_01ABCDEFGH$' "$DIR/session.calls")" 5
+live() { printf '#!/usr/bin/env bash\n[ "$1" = LIVE ] && cat %s\nexit 0\n' "$DIR/live" > "$BIN/session"; chmod +x "$BIN/session"; echo "$1" > "$DIR/live"; }
+live 32; rm -f "$DIR/launches"
+"$CV" launch AA-45 task/AA-45 >/dev/null 2>&1 & waiter=$!
+sleep 1; check "32 connected -> the launch waits" "$([ -f "$DIR/launches" ] && echo launched || echo waiting)" waiting
+echo 31 > "$DIR/live"; wait "$waiter"
+check "  ...and goes when one ends" "$(wc -l < "$DIR/launches" 2>/dev/null | tr -d ' ')" 1
+live "{}"; rm -f "$DIR/launches"
+timeout 10 "$CV" launch AA-45 task/AA-45 >/dev/null 2>&1
+check "an unreadable count does not stop the lane" "$(wc -l < "$DIR/launches" 2>/dev/null | tr -d ' ')" 1
+rm -f "$CLOUD_VERIFY_DIR"/AA-4[45].* "$DIR/launches"
 export CLOUD_SESSION="$BIN/session-default"; rm -f "$BIN/session"
 
 echo "a session that stopped on a usage limit:"
@@ -1016,21 +1046,33 @@ grep -oE 'AA-5[0-9]' <<< "\$*" | head -1 >> "$DIR/order"; echo "View: .../sessio
 EOF
 chmod +x "$BIN/script"
 Q="$CLOUD_VERIFY_DIR/.launch-queue"
-queued() { local i; for i in $(seq 50); do [ "$(ls "$Q" | wc -l)" -ge "$1" ] && return; sleep 0.1; done; }
+queued() { local i; for i in $(seq 600); do [ "$(ls "$Q" | wc -l)" -ge "$1" ] && return; sleep 0.1; done; }
 mkdir -p "$Q"; : > "$Q/0-1.dead"
 echo 1 > "$CLOUD_VERIFY_DIR/AA-53.freshness"; : > "$CLOUD_VERIFY_DIR/AA-54.cloud.main-repair"
 ( exec 9>"$CLOUD_VERIFY_DIR/.launch.lock"; flock 9; : > "$DIR/held"; while [ ! -e "$DIR/go" ]; do sleep 0.1; done ) &
 while [ ! -e "$DIR/held" ]; do sleep 0.1; done
 # AA-51 is next and already at the lock; the rest arrive while it waits there.
+# Spaced, because a launch leaves the line before it starts its session: unspaced, the
+# next one can start first.
 n=1
 for t in 51 52 53 54 55; do
-  CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
+  CLOUD_VERIFY_LAUNCH_SPACING=3 CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
   queued $n; n=$((n + 1)); sleep 0.2
 done
 : > "$DIR/go"; wait
 check "re-checks and main-repairs go before first builds, oldest first" "$(tr '\n' ' ' < "$DIR/order")" "AA-51 AA-53 AA-54 AA-52 AA-55 "
 check "no ticket is left behind, a dead watcher's included" "$(ls -A "$Q" | wc -l | tr -d ' ')" 0
 rm -f "$CLOUD_VERIFY_DIR"/AA-5[0-9].*
+# A re-check that arrives while the account is full passes the first build waiting there.
+live 32; export CLOUD_SESSION="$BIN/session"; rm -f "$DIR/order"
+echo 1 > "$CLOUD_VERIFY_DIR/AA-57.freshness"
+for t in 56 57; do
+  CLOUD_VERIFY_LAUNCH_SPACING=3 CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
+  queued $((t - 55)); sleep 0.3
+done
+echo 31 > "$DIR/live"; wait
+check "a re-check goes ahead of a first build waiting for a container" "$(tr '\n' ' ' < "$DIR/order")" "AA-57 AA-56 "
+export CLOUD_SESSION="$BIN/session-default"; rm -f "$BIN/session" "$CLOUD_VERIFY_DIR"/AA-5[0-9].*
 
 echo "the prompt says how to wait:"
 cat > "$BIN/script" <<EOF

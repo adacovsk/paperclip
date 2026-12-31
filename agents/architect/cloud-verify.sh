@@ -84,6 +84,8 @@
 #   98  stale base (branch not pushed, or base moved) — operator resolves
 #   99  inconclusive (deadline passed with no verdict ref; the session may still publish late,
 #       or the VM reported INCONCLUSIVE because a gate hit its time limit) — relaunch
+#   91  internal only, never a sentinel: the account had no container free for the
+#       session. await_verdict puts it back in the launch queue, as often as it takes.
 #   92  internal only, never a sentinel: the session's sandbox never started.
 #       await_verdict relaunches it itself, and gives up as 99.
 #   93  internal only, never a sentinel: the session stopped on a usage limit.
@@ -123,20 +125,28 @@ MODEL="${CLOUD_VERIFY_MODEL:-claude-sonnet-5-6}"
 RESOLVE_MODEL="${CLOUD_VERIFY_RESOLVE_MODEL:-$MODEL}"
 EFFORT="${CLOUD_VERIFY_EFFORT:-low}"
 RESOLVE_EFFORT="${CLOUD_VERIFY_RESOLVE_EFFORT:-$EFFORT}"
-# A sandbox can fail to come up at all (`provision_error_category: rate_limited`)
-# within a second of launch. The session then reads as idle and never publishes,
-# so a watcher that only waits for the verdict ref spends the full DEADLINE on it,
-# twice, and then escalates a task whose code nothing ever judged. The failures
-# arrive in bursts when a sweep launches twenty sessions within a few minutes, so
-# launches are spaced, and a session that never started is relaunched by this
-# watcher, with backoff, before it ever counts as a 99.
-# 30 s spacing and a 120 s backoff were not enough: one night logged about 150
-# sessions that never started against 22 that delivered, and every retry was one
-# more launch into the same burst. A twenty-session sweep now spreads over half
-# an hour, and a refused start waits 5, 10, then 15 minutes for the limit to clear.
+# A sandbox can fail to come up at all within a second of launch. The session
+# then reads as idle and never publishes, so a watcher that only waits for the
+# verdict ref spends the full DEADLINE on it, twice, and then escalates a task
+# whose code nothing ever judged. So a session that never started is relaunched
+# by this watcher, with backoff, before it ever counts as a 99.
+#
+# The usual cause is `rate_limited` with `provision_limit_category:
+# org_container_limit`: the account runs a fixed number of containers at once.
+# That is a limit on how many are up, not on how fast they start, so spacing
+# launches out does not avoid it: a session outlasts many spacings. A launch
+# therefore waits in the queue until fewer than MAX_LIVE sessions are connected.
+# The number is not published; 32 is the most ever seen up together. A session
+# refused all the same (another machine took the slot, or the limit is lower)
+# goes back to the queue and is not counted against START_RETRIES: a full
+# account says nothing about the task, and counting it turned a busy hour into
+# 99s for code no VM had seen. LAUNCH_SPACING gives a new session time to show up
+# in the count before the next launch reads it.
 START_RETRIES="${CLOUD_VERIFY_START_RETRIES:-3}"
 START_BACKOFF="${CLOUD_VERIFY_START_BACKOFF:-300}"
 LAUNCH_SPACING="${CLOUD_VERIFY_LAUNCH_SPACING:-90}"
+MAX_LIVE="${CLOUD_VERIFY_MAX_LIVE:-32}"
+SLOT_POLL="${CLOUD_VERIFY_SLOT_POLL:-30}"
 
 . "$(dirname "$0")/branch-of.sh"
 
@@ -396,6 +406,12 @@ field() { printf '%s\n' "$1" | sed -n "s/^$2: *//p" | head -1; }
 # Each waiter holds a ticket in .launch-queue, named by class and arrival time and
 # flocked on fd 8, as in verify-sem.sh. A ticket nobody has locked belongs to a
 # dead watcher, and whoever meets it removes it.
+#
+# The first in line also waits for a free container (`slot_free`). It keeps its
+# ticket and looks at the line again after each wait, so a re-check that arrives
+# while the account is full still goes ahead of it. QUEUED_AT is the arrival time
+# of the watcher's first launch: one that was refused a container returns to its
+# old place and not to the back.
 space_launch() {
   local task="$1" stamp="$STATE_DIR/.last-launch" queue="$STATE_DIR/.launch-queue" last now wait t ticket="" class=1
   if [ -s "$STATE_DIR/$task.freshness" ] || [ -f "$STATE_DIR/$task.cloud.main-repair" ]; then class=0; fi
@@ -404,11 +420,16 @@ space_launch() {
   if mkdir -p "$queue" 2>/dev/null; then
     t="$queue/.$BASHPID"
     if exec 8>"$t" && flock -n 8 2>/dev/null; then
-      ticket="$queue/$class-$(date +%s%N).$BASHPID"
+      ticket="$queue/$class-${QUEUED_AT:-$(date +%s%N)}.$BASHPID"
       mv "$t" "$ticket" 2>/dev/null || ticket=""
     fi
   fi
-  while [ -n "$ticket" ] && ! first_in_line "$queue" "$ticket"; do sleep "${CLOUD_VERIFY_QUEUE_POLL:-3}"; done
+  while :; do
+    if [ -n "$ticket" ] && ! first_in_line "$queue" "$ticket"; then sleep "${CLOUD_VERIFY_QUEUE_POLL:-3}"; continue; fi
+    slot_free || { sleep "$SLOT_POLL"; continue; }
+    # The count takes seconds, long enough for a re-check to arrive meanwhile.
+    if [ -z "$ticket" ] || first_in_line "$queue" "$ticket"; then break; fi
+  done
   exec 9>"$STATE_DIR/.launch.lock"
   flock 9 2>/dev/null || true
   last="$(cat "$stamp" 2>/dev/null || echo 0)"; now="$(date +%s)"
@@ -419,6 +440,16 @@ space_launch() {
   # free to go and not up to a whole spacing earlier.
   [ -z "$ticket" ] || rm -f "$ticket"
   exec 8>&- 9>&-
+}
+
+# Whether the account has a container free. A count that cannot be read lets the
+# launch go: a refusal only sends it back here, while holding on an API that is
+# down would stop the lane.
+slot_free() {
+  local live
+  live="$("$CLOUD_SESSION" LIVE 2>/dev/null)" || return 0
+  case "$live" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$live" -lt "$MAX_LIVE" ]
 }
 
 # Whether <ticket> is the first live one in <queue>, clearing dead ones ahead of it.
@@ -502,6 +533,7 @@ cmd_poll() {
     start="$(startup_state "$task")"
     case "$start" in
       started) : > "$STATE_DIR/$task.cloud.started" ;;
+      failed:*" rate_limited") die "session $(cat "$STATE_DIR/$task.cloud.session" 2>/dev/null) was refused a container (${start#failed:})" 91 ;;
       failed:*) die "session $(cat "$STATE_DIR/$task.cloud.session" 2>/dev/null) never started (${start#failed:})" 92 ;;
     esac
     local reset
@@ -568,6 +600,7 @@ cmd_watch() {
   # build, and the re-dispatch that follows offloads the same task a second time.
   echo $$ > "$STATE_DIR/$task.pid"
 
+  QUEUED_AT="$(date +%s%N)"
   if ! await_gate "$task"; then reoffload "$task" "$branch"; return 0; fi
 
   # Subshells are load-bearing, not style: cmd_launch/cmd_poll reach terminal
@@ -638,19 +671,20 @@ await_verdict() {
   while :; do
     ( cmd_poll "$task" ) >> "$STATE_DIR/$task.cloud.log" 2>&1
     rc=$?
-    if [ "$rc" -eq 92 ]; then
+    if [ "$rc" -eq 91 ] || [ "$rc" -eq 92 ]; then
       # Never started, so nothing was judged and nothing was spent: relaunch the
       # same head here rather than surfacing a 99, whose second occurrence in a
       # row escalates. Only from `watch`, which knows the branch, and only while
-      # the worktree still sits on the launched head.
-      starts=$((starts + 1))
+      # the worktree still sits on the launched head. A refused container (91) is
+      # not a start: the relaunch waits in the queue for one, however often.
+      [ "$rc" -eq 91 ] || starts=$((starts + 1))
       if [ -z "$branch" ] || [ "$starts" -gt "$START_RETRIES" ] \
          || [ "$(git rev-parse HEAD 2>/dev/null)" != "$(cat "$STATE_DIR/$task.cloud.launched-head" 2>/dev/null)" ]; then
         rc=99; break
       fi
       sid="$(cat "$STATE_DIR/$task.cloud.session" 2>/dev/null)"
       [ -n "$sid" ] && "$CLOUD_SESSION" DELETE "$sid" >/dev/null 2>&1
-      sleep $((START_BACKOFF * starts))
+      if [ "$rc" -eq 91 ]; then sleep "$SLOT_POLL"; else sleep $((START_BACKOFF * starts)); fi
       ( cmd_launch "$task" "$branch" ) >> "$STATE_DIR/$task.cloud.log" 2>&1 || { rc=$?; break; }
       continue
     fi
