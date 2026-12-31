@@ -27,6 +27,9 @@ export CLOUD_SESSION="$BIN/session-default"
 # launch-gate.sh has its own test, and would read the real usage meter here.
 printf '#!/usr/bin/env bash\necho "$*" >> %s\n' "$DIR/gate.log" > "$BIN/gate-open"; chmod +x "$BIN/gate-open"
 export CLOUD_VERIFY_GATE="$BIN/gate-open"
+# Acceptance waits for a landing slot; the real pool would hold this suite behind
+# every landing on the machine.
+export ACCEPT_SEM_DIR="$DIR/accept-sem"; mkdir -p "$ACCEPT_SEM_DIR"
 
 trap 'rm -rf "$DIR"' EXIT
 PASS=0; FAIL=0
@@ -947,7 +950,7 @@ CLOUD_VERIFY_START_RETRIES=2 CLOUD_VERIFY_POLL=0 CLOUD_VERIFY_MAX_POLLS=2 "$CV" 
 check "refusals do not use up the retries" "$(wc -l < "$DIR/launches" | tr -d ' ')" 6
 check "  ...and the session that came up is watched" "$([ -f "$CLOUD_VERIFY_DIR/AA-44.cloud.started" ] && echo yes || echo no)" yes
 check "  ...each refused session deleted" "$(grep -c '^DELETE session_01ABCDEFGH$' "$DIR/session.calls")" 5
-live() { printf '#!/usr/bin/env bash\n[ "$1" = LIVE ] && cat %s\nexit 0\n' "$DIR/live" > "$BIN/session"; echo "$1" > "$DIR/live"; }
+live() { printf '#!/usr/bin/env bash\n[ "$1" = LIVE ] && cat %s\nexit 0\n' "$DIR/live" > "$BIN/session"; chmod +x "$BIN/session"; echo "$1" > "$DIR/live"; }
 live 32; rm -f "$DIR/launches"
 "$CV" launch AA-45 task/AA-45 >/dev/null 2>&1 & waiter=$!
 sleep 1; check "32 connected -> the launch waits" "$([ -f "$DIR/launches" ] && echo launched || echo waiting)" waiting
@@ -1049,9 +1052,11 @@ echo 1 > "$CLOUD_VERIFY_DIR/AA-53.freshness"; : > "$CLOUD_VERIFY_DIR/AA-54.cloud
 ( exec 9>"$CLOUD_VERIFY_DIR/.launch.lock"; flock 9; : > "$DIR/held"; while [ ! -e "$DIR/go" ]; do sleep 0.1; done ) &
 while [ ! -e "$DIR/held" ]; do sleep 0.1; done
 # AA-51 is next and already at the lock; the rest arrive while it waits there.
+# Spaced, because a launch leaves the line before it starts its session: unspaced, the
+# next one can start first.
 n=1
 for t in 51 52 53 54 55; do
-  CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
+  CLOUD_VERIFY_LAUNCH_SPACING=3 CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
   queued $n; n=$((n + 1)); sleep 0.2
 done
 : > "$DIR/go"; wait
@@ -1062,7 +1067,7 @@ rm -f "$CLOUD_VERIFY_DIR"/AA-5[0-9].*
 live 32; export CLOUD_SESSION="$BIN/session"; rm -f "$DIR/order"
 echo 1 > "$CLOUD_VERIFY_DIR/AA-57.freshness"
 for t in 56 57; do
-  CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
+  CLOUD_VERIFY_LAUNCH_SPACING=3 CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
   queued $((t - 55)); sleep 0.3
 done
 echo 31 > "$DIR/live"; wait
