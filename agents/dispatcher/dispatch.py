@@ -550,6 +550,9 @@ def next_stage(parent: dict, children: list[dict], git: GitState, pr_head: str |
     if live_stage(stages):
         return Decision("skip", "a stage is still open")
     if not git.exists:
+        if pr_merged:
+            # The reaper clears an idle merged worktree while the task waits in review.
+            return Decision("skip", "PR merged and its worktree cleared; landing owns it")
         return Decision("handoff", "no worktree")
 
     if unconsumed_rebase(stages):
@@ -1756,6 +1759,8 @@ def sweep(api: Api, project: Path) -> None:
     # Before promotion, so a task parked here is a candidate this same sweep.
     with skip_unreachable("park-stranded-todos"):
         park_stranded_todos(api, agents)
+    with skip_unreachable("restore-worktrees"):
+        restore_worktrees(api, project)
     released = promoted = judged = 0
     # A dedupe cut short may have left a hold on a duplicate it would have moved,
     # and releasing that hold frees its task early, so the release waits a sweep.
@@ -2953,6 +2958,29 @@ def park_stranded_todos(api: Api, agents: dict | None = None) -> int:
             f"strand  {issue['identifier']}: stranded todo -> backlog",
         )
     return len(parked)
+
+
+def restore_worktrees(api: Api, project: Path) -> int:
+    """Give a `todo` task back the worktree the reaper removed. Returns how many.
+
+    The reaper clears the idle worktree of a merged task in review and keeps its
+    branch. Sent back to `todo` after that, the task's Worker finds no directory and
+    aborts. Only a task with its own local branch is restored: one with no branch
+    was never allocated, which is promotion's work. A held task is not run, so it waits.
+    """
+    branches = set(git(project, "for-each-ref", "--format=%(refname:lstrip=3)", "refs/heads/task/").split())
+    restored = 0
+    for issue in api.issues(status="todo"):
+        ident = issue["identifier"]
+        if ident not in branches or issue.get("hold") or not issue.get("assigneeAgentId") or stage_of(issue) \
+                or (project / ".paperclip" / "worktrees" / ident).is_dir():
+            continue
+        with skip_item(f"restore {ident}"):
+            print(("DRY " if api.dry_run else "") + f"restore {ident}: worktree from its kept branch", flush=True)
+            if not api.dry_run:
+                promotion.allocate(project, ident)
+            restored += 1
+    return restored
 
 
 def verify_queue(issues: list[dict], agents: dict) -> list[dict]:

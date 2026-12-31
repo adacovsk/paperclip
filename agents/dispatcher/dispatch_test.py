@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 from unittest import mock
 from pathlib import Path
+from types import SimpleNamespace
 
 _spec = importlib.util.spec_from_file_location("dispatch", Path(__file__).with_name("dispatch.py"))
 dispatch = importlib.util.module_from_spec(_spec)
@@ -154,6 +155,11 @@ class ReviewerStage(unittest.TestCase):
             dispatch.clear_landed_result("T-1")
             dispatch.clear_landed_result("T-1")
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["T-1.landed"])
+
+    def test_a_merged_parent_whose_worktree_was_reaped_is_not_handed_off(self):
+        stages = [child("Verify: T-1", "done", "2026-01-02T00:00:00Z")]
+        self.assertEqual(decide(parent(), stages, GitState(exists=False), pr_merged=True).kind, "skip")
+        self.assertEqual(decide(parent(), stages, GitState(exists=False)).kind, "handoff")
 
     def test_a_verify_whose_pr_merged_is_left_to_the_merge_sweep(self):
         stages = [self.review, child("Verify: T-1", "done", "2", "verify")]
@@ -2218,7 +2224,7 @@ class SweepSurvivesFailedReads(unittest.TestCase):
     # without the PR listing; every other step must run whatever failed before it.
     PR_STEPS = ("close_landed_verifies", "merge_main_repairs", "release_holds")
     OTHER_STEPS = ("collect_landings", "close_superseded", "requeue_base_red", "route_sentinels",
-                   "file_main_repair", "dedupe_duplicates", "sweep_issue_links", "park_stranded_todos",
+                   "file_main_repair", "dedupe_duplicates", "sweep_issue_links", "park_stranded_todos", "restore_worktrees",
                    "facilitator_checks", "publish_roadmap")
 
     class Api:
@@ -2442,6 +2448,40 @@ class WithdrawReadyPr(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RestoreWorktreesTest(unittest.TestCase):
+    """Run on a real repo: the refusal it answers is git's own."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.project = Path(tmp.name)
+        self.git("init", "-q", "-b", "main")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+        self.git("branch", "task/AA-1")
+
+    def git(self, *args):
+        return dispatch.git(self.project, *args)
+
+    def restore(self, dry=False, **kw):
+        issue = {"identifier": "AA-1", "title": "Do a thing", "assigneeAgentId": "worker", **kw}
+        return dispatch.restore_worktrees(SimpleNamespace(dry_run=dry, issues=lambda **_: [issue]), self.project)
+
+    def test_a_task_sent_back_gets_its_kept_branch_checked_out(self):
+        wt = self.project / ".paperclip" / "worktrees" / "AA-1"
+        self.assertEqual(self.restore(), 1)
+        self.assertEqual(dispatch.git(wt, "branch", "--show-current").strip(), "task/AA-1")
+        self.assertEqual(self.restore(), 0)  # nothing left to restore
+
+    def test_tasks_no_worker_is_about_to_open_are_left(self):
+        for kw in ({"identifier": "AA-2"}, {"hold": {"kind": "planner"}}, {"assigneeAgentId": None},
+                   {"title": "Verify: AA-1 thing"}):
+            self.assertEqual(self.restore(**kw), 0)
+
+    def test_a_dry_run_creates_nothing(self):
+        self.restore(dry=True)
+        self.assertFalse((self.project / ".paperclip").exists())
 
 
 class StrandedTodoTest(unittest.TestCase):
