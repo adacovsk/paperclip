@@ -296,5 +296,31 @@ class Writers(unittest.TestCase):
         self.assertEqual(promote.registry_files(self.project), set())
 
 
+class Assign(unittest.TestCase):
+    def run_assign(self, current):
+        writes = []
+        api = types.SimpleNamespace(dry_run=False, get=lambda path: current,
+                                    write=lambda *a: writes.append(a[2]))
+        saved = promote.git
+        promote.git = lambda cwd, *args: "task/AA-1\n"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ok = promote.allocate_and_assign(api, {"Worker": "w"}, Path(tmp), {"id": "i1", **task()}, BODY)
+        finally:
+            promote.git = saved
+        return ok, writes
+
+    def test_a_backlog_task_is_promoted_then_assigned(self):
+        ok, writes = self.run_assign({"status": "backlog"})
+        self.assertTrue(ok)
+        self.assertEqual([w.get("status") for w in writes], ["todo", None])
+        self.assertEqual(writes[1], {"assigneeAgentId": "w"})
+
+    def test_a_task_dispatched_meanwhile_is_not_written_over(self):
+        for current in ({"status": "in_progress", "assigneeAgentId": "w"}, {"status": "backlog", "assigneeAgentId": "w"},
+                        {"status": "backlog", "executionRunId": "r"}):
+            self.assertEqual(self.run_assign(current), (False, []))
+
+
 if __name__ == "__main__":
     unittest.main()

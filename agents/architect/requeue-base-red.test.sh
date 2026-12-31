@@ -198,6 +198,13 @@ echo '[{"identifier":"T-1","id":"u1","status":"blocked","assigneeAgentId":"arch"
 out="$(bash "$R")"
 case "$out" in *"requeued T-1"*"touches assets/data/spells.json"*) ok "a fix to a data-guard site's file requeues";; *) fail "data site touch did not requeue: $out";; esac
 
+# 9b2. The same site written `<path> <guard> <message>`, with no `:` → requeued too.
+reset
+printf '%s\nT-1\nassets/data/spells.json check_mechanic_keys a field no arm reads\n' "$DB" > "$V/T-1.base-red"
+echo '[{"identifier":"T-1","id":"u1","status":"blocked","assigneeAgentId":"arch"}]' > "$D/issues.json"
+out="$(bash "$R")"
+case "$out" in *"requeued T-1"*"touches assets/data/spells.json"*) ok "a site with no suffix requeues";; *) fail "space-separated site did not requeue: $out";; esac
+
 # 9c. The build predates a fix the marker's stamp already carries → requeued
 #     from the built base. Stamped with main at write time, the marker alone
 #     would wait for a commit after the stamp, and the fix is before it.

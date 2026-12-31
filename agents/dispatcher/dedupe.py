@@ -34,6 +34,10 @@ RANK = {"done": 5, "in_review": 4, "in_progress": 3, "todo": 2, "backlog": 1, "b
 CANCELLABLE = {"backlog", "blocked"}
 #: A truncated title shorter than this is too generic to call a match on its own.
 MIN_WORDS = 6
+#: Tasks filed afresh under the same title each time their condition returns. The
+#: last one being done says nothing about this one, and cancelling it as a copy threw
+#: away the hold its owner had just decided.
+RECURRING = ("Backlog low", "Re-attach GitHub issues")
 _SECTION = re.compile(r"§\s*(\d+(?:\.\d+)+)")
 
 
@@ -62,7 +66,7 @@ def same_work(a: str, b: str) -> bool:
 
 
 def is_candidate(issue: dict, now: datetime, days: int = 7) -> bool:
-    if section_claims.is_stage(issue):
+    if section_claims.is_stage(issue) or issue["title"].startswith(RECURRING):
         return False
     return section_claims.is_live(issue, days, now)
 

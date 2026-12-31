@@ -57,6 +57,13 @@ class Candidates(unittest.TestCase):
     def test_a_reviewer_follow_up_is_a_candidate(self):
         self.assertTrue(dedupe.is_candidate(task("AA-2", "§4.1464 — Split a file", parentId="p"), NOW))
 
+    def test_a_recurring_control_task_is_not_a_candidate(self):
+        self.assertFalse(dedupe.is_candidate(task("AA-2", "Backlog low — 3 of 12"), NOW))
+        spec = importlib.util.spec_from_file_location("issue_links", Path(dedupe.__file__).with_name("issue_links.py"))
+        issue_links = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(issue_links)
+        self.assertFalse(dedupe.is_candidate(task("AA-3", issue_links.ORPHAN_TITLE), NOW))
+
     def test_cancelled_is_not_live(self):
         self.assertFalse(dedupe.is_candidate(task("AA-2", "Something", status="cancelled"), NOW))
 

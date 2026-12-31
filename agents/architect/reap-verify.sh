@@ -138,6 +138,15 @@ printf '%s\n' "$REAPED_CODE" > "$VERIFY_DIR/$ID.exit"
 printf 'reaped: %s (build stopped deliberately; the task could not consume the result)\n' "$REASON" \
   >> "$VERIFY_DIR/$ID.log" 2>/dev/null || true
 
+# A cloud verify has no local build: what is alive is its watcher, waiting on the
+# launch gate or on the VM's verdict. Left running, a watcher held at the gate
+# offloads again when the gate opens, and that launch deletes the sentinel written
+# above, so a merged task bought a VM.
+watcher=""
+for unit in $(systemctl --user list-units --no-legend --plain "cloudwatch-$ID-*" 2>/dev/null | awk '{print $1}'); do
+  systemctl --user stop "$unit" 2>/dev/null && watcher="${watcher:+$watcher }$unit"
+done
+
 stopped=""
 # A transient scope is an exact, atomic handle on the whole chain: stopping the
 # unit kills its cgroup, so no descendant can be missed and nothing else can be
@@ -168,6 +177,7 @@ if [ -z "$stopped" ]; then
   done
 fi
 
+stopped="${stopped}${watcher:+${stopped:+ }$watcher}"
 if [ -n "$stopped" ]; then
   printf 'reap-verify: %s reaped (%s) via %s; sentinel %s written.\n' "$ID" "$REASON" "$stopped" "$REAPED_CODE"
 else
