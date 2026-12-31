@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from datetime import datetime, timezone
@@ -824,6 +825,18 @@ class SweepStranded(unittest.TestCase):
         finally:
             m.merged_branches, m.stranded_branches, m.nightly, m.REPORT_FILE = saved
         self.assertIn("error", report["statusFlags"])
+
+    def test_the_nightly_is_read_between_branch_scans(self):
+        saved = (m.nightly, m.REPORT_FILE)
+        try:
+            m.nightly = lambda *a, **k: {"state": "failure"}
+            with tempfile.TemporaryDirectory() as tmp:
+                m.REPORT_FILE = Path(tmp, "report.json")
+                m.REPORT_FILE.write_text(json.dumps({"branchesAt": time.time(), "nightly": {"state": "pending"}}))
+                report = m.sweep(self.Api(), Path(tmp), set(), [])
+        finally:
+            m.nightly, m.REPORT_FILE = saved
+        self.assertEqual(report["nightly"], {"state": "failure"})
 
     def test_without_the_pr_listing_the_branch_scan_waits(self):
         # With no listing every branch reads as PR-less, so a live PR's branch would be deletable.

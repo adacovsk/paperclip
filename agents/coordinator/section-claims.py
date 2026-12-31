@@ -169,6 +169,10 @@ def claims(issues: list[dict], section: str, title: str, exclude: str | None,
     return list(found.values())
 
 
+def claim_line(issue: dict, why: str) -> str:
+    return f"{issue.get('identifier')}\t{issue.get('status')}\t{why}\t{issue.get('title', '')[:90]}"
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("section", help="roadmap section number, e.g. 4.1020 (a leading § is ignored)")
@@ -202,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     found = claims(issues, section, args.title, args.exclude, args.days, datetime.now(timezone.utc),
                    args.paths if args.slice else None)
     for issue, why in found:
-        print(f"{issue.get('identifier')}\t{issue.get('status')}\t{why}\t{issue.get('title', '')[:90]}")
+        print(claim_line(issue, why))
     return 1 if found else 0
 
 

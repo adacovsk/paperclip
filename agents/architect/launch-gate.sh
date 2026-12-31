@@ -47,6 +47,10 @@ PROBE_MAX_WAIT="${LAUNCH_GATE_PROBE_MAX_WAIT:-21600}"
 PROBE_DEADLINE="${LAUNCH_GATE_PROBE_DEADLINE:-14400}"
 # The Architect reads a red result and only then writes the marker that says whose it is.
 JUDGE_GRACE="${LAUNCH_GATE_JUDGE_GRACE:-1800}"
+# A probe's watcher records its pid within seconds of the check that sent it out. Past
+# this long with no live one, nothing will ever report: the check was run by hand, for a
+# task that may not exist, or the watcher was killed.
+WATCHER_GRACE="${LAUNCH_GATE_WATCHER_GRACE:-600}"
 FETCH_EVERY="${LAUNCH_GATE_FETCH_EVERY:-240}"
 now="${LAUNCH_GATE_NOW:-$(date +%s)}"
 
@@ -54,6 +58,9 @@ hold() { echo "$*"; exit 3; }
 mtime() { stat -c %Y "$1" 2>/dev/null || echo 0; }
 contains() { [ "$1" = "$2" ] || git merge-base --is-ancestor "$1" "$2" 2>/dev/null; }  # <sha> <later sha>
 when() { date -d "@$1" '+%a %H:%M'; }
+
+# Whether a watcher is alive to report on <task>.
+watched() { local pid; pid="$(cat "$S/$1.pid" 2>/dev/null)"; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
 
 # Exempt from the red-main hold, and no evidence about main when they pass.
 own_errand() { case "$1" in op-*) return 0 ;; esac; [ -f "$S/$1.cloud.main-repair" ]; }
@@ -122,6 +129,7 @@ check() {
     if [ -f "$S/$p_task.base-red" ] && [ "$(mtime "$S/$p_task.base-red")" -ge "$p_at" ]; then
       p_state=red; printf '%s %s %s red\n' "$p_task" "$p_sha" "$p_at" > "$S/.main-probe"
     elif [ $((now - p_at)) -gt "$PROBE_DEADLINE" ] \
+      || { [ ! -f "$S/$p_task.exit" ] && [ $((now - p_at)) -gt "$WATCHER_GRACE" ] && ! watched "$p_task"; } \
       || { [ -f "$S/$p_task.exit" ] && [ $((now - $(mtime "$S/$p_task.exit"))) -gt "$JUDGE_GRACE" ]; }; then
       probe "$task" "$main"
     else

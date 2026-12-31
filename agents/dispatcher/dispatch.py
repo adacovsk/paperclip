@@ -83,6 +83,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import functools
 import importlib.util
 import json
@@ -820,6 +821,10 @@ INCONCLUSIVE = ("99", "75")
 # sweep, and a first launch goes to the Architect as before.
 LAUNCH_BUDGET_S = int(os.environ.get("DISPATCH_LAUNCH_BUDGET_S", "240"))
 RUN_START = time.monotonic()
+
+
+#: Promotion judges no further candidate past this many seconds of run time.
+PROMOTE_BUDGET_S = int(os.environ.get("DISPATCH_PROMOTE_BUDGET_S", "480"))
 
 
 def launch_budget_left() -> bool:
@@ -1771,7 +1776,7 @@ def sweep(api: Api, project: Path) -> None:
             released = release_holds(api, pr_heads, agents)
     if pr_heads is not None:
         with skip_unreachable("promote"):
-            promoted, judged = promotion.promote(api, agents, project, pr_heads)
+            promoted, judged = promotion.promote(api, agents, project, pr_heads, RUN_START + PROMOTE_BUDGET_S)
 
     # What promote.py could not decide needs the Coordinator's judgment; ask only
     # when it left such candidates and a slot is still free for them. Unread
@@ -2210,8 +2215,9 @@ DEPENDENCY_BUMP = re.compile(r"^Verify: dependency bump\b")
 #: landings for hours while their PRs sat as drafts. Four keeps that queue
 #: short without running a gate per core beside the builds.
 LAND_MAX_RUNNING = int(os.environ.get("DISPATCH_LAND_MAX_RUNNING", "4"))
-#: A land.sh still running after this long is hung, not slow; it is killed and
-#: the next sweep starts the landing again.
+#: A land.sh still running this long after it last waited for a gate slot is hung, not
+#: slow; it is killed and the next sweep starts the landing again. Four landings share
+#: one slot, so the wait alone can outlast this, and counting it killed most of them.
 LAND_STALE_S = int(os.environ.get("DISPATCH_LAND_STALE_S", "1800"))
 
 
@@ -2220,8 +2226,13 @@ def landing_files(parent: str) -> tuple[Path, Path, Path]:
     return tuple(VERIFY_DIR / f"{parent}.land.{ext}" for ext in ("pid", "out", "rc"))
 
 
+def landing_stamp(parent: str) -> Path:
+    """Touched by `verify-sem.sh` for as long as this landing is queued for a slot."""
+    return VERIFY_DIR / f"{parent}.land.wait"
+
+
 def clear_landing(parent: str) -> None:
-    for f in landing_files(parent):
+    for f in (*landing_files(parent), landing_stamp(parent)):
         f.unlink(missing_ok=True)
 
 
@@ -2233,9 +2244,14 @@ def landing_pid(parent: str) -> tuple[int, str, str] | None:
         return None
 
 
-def landing_alive(pid: int) -> bool:
+def last_moved(*files: Path) -> float:
+    """The newest mtime among `files`; 0 when none exists."""
+    return max((f.stat().st_mtime for f in files if f.exists()), default=0.0)
+
+
+def landing_alive(pid: int, script: str = "land.sh") -> bool:
     try:
-        return b"land.sh" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        return script.encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
 
@@ -2266,12 +2282,12 @@ def landing_running(parent: str) -> bool:
         print(f"sentinel {rec[2]}: land.sh died without a result; landing again", flush=True)
         clear_landing(parent)
         return False
-    if time.time() - landing_files(parent)[0].stat().st_mtime > LAND_STALE_S:
+    if time.time() - last_moved(landing_files(parent)[0], landing_stamp(parent)) > LAND_STALE_S:
         try:
             os.killpg(rec[0], 9)
         except OSError:
             pass
-        print(f"sentinel {rec[2]}: land.sh ran past {LAND_STALE_S}s; killed, landing again next sweep", flush=True)
+        print(f"sentinel {rec[2]}: land.sh ran past {LAND_STALE_S}s holding a slot; killed, landing again next sweep", flush=True)
         clear_landing(parent)
     return True
 
@@ -2391,6 +2407,17 @@ def start_publish(api: Api, parent: dict) -> None:
     print(f"publish {identifier}: started publish-draft.sh (pid {proc.pid})", flush=True)
 
 
+def start_detached(cmd: list[str], out: Path, rc: Path, cwd: Path | None = None, **env: str) -> subprocess.Popen:
+    """Run `cmd` past the end of this sweep: its output in `out`, then its exit code in `rc`."""
+    # The rc is written through a rename so a sweep never reads half of it.
+    script = '"$0" "$@" > "$OUT" 2>&1; echo $? > "$RC.tmp" && mv "$RC.tmp" "$RC"'
+    return subprocess.Popen(
+        ["bash", "-c", script, *cmd], cwd=cwd, env={**os.environ, "OUT": str(out), "RC": str(rc), **env},
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,  # outlives the sweep, and a stale kill reaches its whole tree
+    )
+
+
 def start_landing(api: Api, verify: dict, parent: dict) -> bool:
     """Start `land.sh` detached on a green verify; False when it was not started."""
     running = sum(1 for f in VERIFY_DIR.glob("*.land.pid") if landing_running(f.name[: -len(".land.pid")]))
@@ -2402,16 +2429,10 @@ def start_landing(api: Api, verify: dict, parent: dict) -> bool:
         return False
     pid_f, out_f, rc_f = landing_files(parent["identifier"])
     clear_landing(parent["identifier"])
-    # The rc is written through a rename so a sweep never reads half of it.
-    script = '"$0" "$@" > "$OUT" 2>&1; echo $? > "$RC.tmp" && mv "$RC.tmp" "$RC"'
     try:
-        proc = subprocess.Popen(
-            ["bash", "-c", script, str(HERE.parent / "architect" / "land.sh"),
-             parent["identifier"], verify["identifier"], parent["title"]],
-            env={**os.environ, "OUT": str(out_f), "RC": str(rc_f)},
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,  # outlives the sweep, and a stale kill reaches its whole tree
-        )
+        proc = start_detached(
+            [str(HERE.parent / "architect" / "land.sh"), parent["identifier"], verify["identifier"], parent["title"]],
+            out_f, rc_f, VERIFY_SEM_STAMP=str(landing_stamp(parent["identifier"])))
     except OSError as exc:
         print(f"sentinel {verify['identifier']}: land.sh did not start ({exc})", flush=True)
         return False
@@ -2567,6 +2588,63 @@ def main_repair_candidates(prs: list[dict]) -> list[tuple[dict, str]]:
     return out
 
 
+def repair_merge_files(identifier: str) -> tuple[Path, Path, Path, Path]:
+    """`{task}.merge.pid` ("<pid> <issue id> <head>"), `.out`, `.rc` (written last), `.wait` (slot queue stamp)."""
+    return tuple(VERIFY_DIR / f"{identifier}.merge.{ext}" for ext in ("pid", "out", "rc", "wait"))
+
+
+def clear_repair_merge(identifier: str) -> None:
+    for f in repair_merge_files(identifier):
+        f.unlink(missing_ok=True)
+
+
+def repair_merge_running(identifier: str) -> bool:
+    """A started op-merge.sh with no result yet. A dead or hung one is cleared, and merged again."""
+    pid_f, _, _, stamp = repair_merge_files(identifier)
+    try:
+        pid = int(pid_f.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    alive = landing_alive(pid, "op-merge.sh")
+    if alive and time.time() - last_moved(pid_f, stamp) <= LAND_STALE_S:
+        return True
+    if alive:
+        with contextlib.suppress(OSError):
+            os.killpg(pid, 9)
+    print(f"merge   {identifier}: op-merge.sh {'hung; killed' if alive else 'died without a result'}", flush=True)
+    clear_repair_merge(identifier)
+    return False
+
+
+def collect_repair_merges(api: Api) -> set[str]:
+    """Report every finished main-repair merge; the tasks it merged. A merged PR is off the open listing, so its files are read instead."""
+    merged = set()
+    for rc_f in sorted(VERIFY_DIR.glob("*.merge.rc")):
+        identifier = rc_f.name[: -len(".merge.rc")]
+        with skip_item(f"merge   {identifier}"):
+            pid_f, out_f, _, _ = repair_merge_files(identifier)
+            try:
+                rc = int(rc_f.read_text().strip())
+                _, issue_id, sha = pid_f.read_text().split()
+                said = (out_f.read_text().strip().splitlines() or [f"op-merge.sh exit {rc}"])[-1]
+            except (OSError, ValueError):
+                clear_repair_merge(identifier)  # a result with no record of what it was for
+                continue
+            print(f"merge   {identifier}: {said}", flush=True)
+            if api.dry_run:
+                continue
+            clear_repair_merge(identifier)
+            if rc == 0:
+                merged.add(identifier)
+                api.write(
+                    "POST", f"/issues/{issue_id}/comments",
+                    {"body": f"Merged by the Dispatcher: main-repair at `{sha[:9]}`, merged as soon as it "
+                             f"was pushed rather than after its verify (`op-merge.sh`).\n\n`{said}`"},
+                    f"  comment on {identifier}",
+                )
+    return merged
+
+
 def merge_main_repairs(api: Api, project: Path, prs: list[dict]) -> None:
     """Merge every open main-repair PR as soon as it is pushed, before its verify.
 
@@ -2579,33 +2657,36 @@ def merge_main_repairs(api: Api, project: Path, prs: list[dict]) -> None:
     the landing gate), marks a draft ready, merges the exact head
     (`--match-head-commit`) and reaps the build nobody will read. A head it
     refused is not re-gated until it changes, so calling it every sweep is cheap.
+
+    It runs detached, and a later sweep reports it: its gate can outlast the sweep's own
+    timeout, and run inline it took every step after it down, sweep after sweep.
     """
+    merged = collect_repair_merges(api)
     for pr, identifier in main_repair_candidates(prs):
+        if identifier in merged:
+            continue  # `prs` was listed before it merged
         # Per PR: a status read or a merge that fails costs that PR. A merge that
         # timed out may still have landed; the next sweep's PR listing says which.
         with skip_item(f"merge   #{pr['number']}"):
             issue = api.get(f"/issues/{identifier}")
             if not issue or issue.get("status") in ("done", "cancelled") or needs_architect(issue) != "main-repair":
                 continue
+            if repair_merge_running(identifier):
+                print(f"merge   #{pr['number']} {identifier}: op-merge.sh is still running", flush=True)
+                continue
             sha = pr["headRefOid"]
             what = f"merge   #{pr['number']} {identifier}: main-repair at {sha[:9]}, before its verify"
             print(("DRY " if api.dry_run else "") + what, flush=True)
             if api.dry_run:
                 continue
-            out = subprocess.run(
-                [str(HERE.parent / "architect" / "op-merge.sh"), str(pr["number"])],
-                cwd=project, capture_output=True, text=True, timeout=600,
-                env={**os.environ, "PAPERCLIP_PROJECT": str(project)},
-            )
-            said = (out.stdout.strip().splitlines() or [out.stderr.strip() or f"op-merge.sh exit {out.returncode}"])[-1]
-            print(f"  {said}", flush=True)
-            if out.returncode == 0:
-                api.write(
-                    "POST", f"/issues/{issue['id']}/comments",
-                    {"body": f"Merged by the Dispatcher: main-repair at `{sha[:9]}`, merged as soon as it "
-                             f"was pushed rather than after its verify (`op-merge.sh`).\n\n`{said}`"},
-                    f"  comment on {identifier}",
-                )
+            pid_f, out_f, rc_f, stamp = repair_merge_files(identifier)
+            VERIFY_DIR.mkdir(parents=True, exist_ok=True)
+            # A gate pool of its own: a red `main` holds up everything queued in the others.
+            proc = start_detached(
+                [str(HERE.parent / "architect" / "op-merge.sh"), str(pr["number"])], out_f, rc_f, cwd=project,
+                PAPERCLIP_PROJECT=str(project), VERIFY_SEM_STAMP=str(stamp), VERIFY_SEM_SLOTS="1",
+                VERIFY_SEM_DIR=f"/tmp/verify-sem-{os.getuid()}-repair")
+            pid_f.write_text(f"{proc.pid} {issue['id']} {sha}\n")
 
 
 def same_code(project: Path, old: str, new: str) -> bool:

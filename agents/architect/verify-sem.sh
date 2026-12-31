@@ -22,10 +22,19 @@
 # waiting behind them is the stall the bound was never meant to cause.
 #
 # The lock is an flock on fd 9, held by this shell while the command runs as
-# its child, so the kernel frees the slot when this process dies. Waiters poll
-# with jitter and are not served in arrival order; a gate run lasts minutes, so
-# losing a round costs seconds. VERIFY_SEM_SLOTS=0 disables the wait, and a box
-# without flock runs unbounded rather than failing the gate.
+# its child, so the kernel frees the slot when this process dies.
+# VERIFY_SEM_SLOTS=0 disables the wait, and a box without flock runs unbounded
+# rather than failing the gate.
+#
+# WAITERS ARE SERVED IN ARRIVAL ORDER. Each holds a ticket in <pool>/queue, named
+# by its arrival time and flocked on fd 8, and only the oldest live ticket tries
+# for a slot. Without the order, a standing queue starved some waiters for hours.
+# A ticket nobody has locked belongs to a dead waiter, and whoever meets it removes
+# it. The project's own script takes slots without a ticket, so a run it starts
+# directly can still go first.
+#
+# VERIFY_SEM_STAMP names a file touched on every poll while this waits. A caller that
+# kills a hung run measures from it, so time spent queued is not read as a hang.
 #
 # The body is one function called on the last line. bash reads a script as it
 # runs it, and this one can sit in its wait loop for minutes; a pull that
@@ -33,24 +42,47 @@
 # function is read whole before it runs.
 set -uo pipefail
 
+# Whether <ticket> is the oldest live one in <queue>, clearing dead ones ahead of it.
+first_in_line() {
+  local t
+  for t in "$1"/*; do
+    [ "$t" = "$2" ] && return 0
+    [ -e "$t" ] || continue
+    if flock -n "$t" true 2>/dev/null; then rm -f "$t"; else return 1; fi
+  done
+  return 0
+}
+
 main() {
-  local slots="${VERIFY_SEM_SLOTS:-2}" dir="${VERIFY_SEM_DIR:-/tmp/verify-sem-$(id -u)}" waited=0 nap i held=0
+  local slots="${VERIFY_SEM_SLOTS:-2}" dir="${VERIFY_SEM_DIR:-/tmp/verify-sem-$(id -u)}" waited=0 nap i held=0 ticket="" t
   [ "$#" -gt 0 ] || { echo "usage: ${0##*/} <command> [args...]" >&2; return 2; }
   renice -n 10 -p $$ >/dev/null 2>&1 || true
   if [ -z "${VERIFY_SEM_HELD:-}" ] && [ "$slots" -gt 0 ] 2>/dev/null \
-     && command -v flock >/dev/null 2>&1 && mkdir -p "$dir" 2>/dev/null; then
+     && command -v flock >/dev/null 2>&1 && mkdir -p "$dir/queue" 2>/dev/null; then
+    # Locked under a hidden name and then moved into view: a ticket is never
+    # visible unlocked while its owner lives. No ticket means no order, not no gate.
+    t="$dir/queue/.$$"
+    if exec 8>"$t" && flock -n 8; then
+      ticket="$dir/queue/$(date +%s%N).$$"
+      mv "$t" "$ticket" 2>/dev/null || ticket=""
+    fi
     while [ "$held" = 0 ]; do
-      for ((i = 1; i <= slots; i++)); do
-        exec 9>"$dir/slot-$i.lock" || break 2
-        if flock -n 9; then held=1; break; fi
-        exec 9>&-
-      done
+      if [ -z "$ticket" ] || first_in_line "$dir/queue" "$ticket"; then
+        for ((i = 1; i <= slots; i++)); do
+          exec 9>"$dir/slot-$i.lock" || break 2
+          if flock -n 9; then held=1; break; fi
+          exec 9>&-
+        done
+      fi
       [ "$held" = 1 ] && break
+      [ -z "${VERIFY_SEM_STAMP:-}" ] || touch "$VERIFY_SEM_STAMP" 2>/dev/null
       [ "$waited" -eq 0 ] && echo "verify-sem: $slots gate run(s) already going; waiting for a slot." >&2
       nap=$((1 + RANDOM % 3))
       sleep "$nap"
       waited=$((waited + nap))
     done
+    [ -z "$ticket" ] || rm -f "$ticket"
+    exec 8>&-
     [ "$waited" -gt 0 ] && echo "verify-sem: got a slot after ${waited}s." >&2
     export VERIFY_SEM_HELD=1
   fi

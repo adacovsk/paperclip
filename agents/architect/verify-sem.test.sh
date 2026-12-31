@@ -41,6 +41,21 @@ else
   fail "the wait was silent: $(cat "$D/waiter.err")"
 fi
 
+# --- waiters run in arrival order, past a dead one's ticket ---------------------
+( exec 9>"$D/sem/slot-1.lock"; flock 9; sleep 5 ) &
+holder=$!
+sleep 0.3
+mkdir -p "$D/sem/queue"; : > "$D/sem/queue/0000000000000000000.1"
+waiters=()
+for n in 1 2 3 4; do
+  sem env VERIFY_SEM_SLOTS=1 VERIFY_SEM_STAMP="$D/stamp" "$SEM" bash -c 'echo "$0" >> "$1"' "$n" "$D/order" 2>/dev/null &
+  waiters+=($!); sleep 0.4
+done
+if [ -e "$D/stamp" ]; then ok "a waiter touches its stamp"; else fail "no stamp while waiting"; fi
+wait "$holder" "${waiters[@]}"
+check "waiters are served in arrival order" "$(tr -d '\n' < "$D/order")" "1234"
+check "no ticket is left behind" "$(ls -A "$D/sem/queue" | wc -l | tr -d ' ')" "0"
+
 # --- a second slot is used past a held first one ------------------------------
 ( exec 9>"$D/sem/slot-1.lock"; flock 9; sleep 3 ) &
 holder=$!

@@ -991,13 +991,24 @@ class MergeMainRepairs(unittest.TestCase):
         ]
         self.assertEqual([p["number"] for p, _ in dispatch.main_repair_candidates(prs)], [7, 8, 9])
 
-    def run_merge(self, issue, rc=0, **pr):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.object(dispatch, "VERIFY_DIR", Path(tmp.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_merge(self, issue, **pr):
         api = mock.Mock(dry_run=False)
         api.get.return_value = issue
-        done = mock.Mock(returncode=rc, stdout="op-merge #7: merged fffffffff\n", stderr="")
-        with mock.patch.object(dispatch.subprocess, "run", return_value=done) as run:
+        with mock.patch.object(dispatch, "start_detached", return_value=mock.Mock(pid=999999999)) as run:
             dispatch.merge_main_repairs(api, Path("."), [self.pr(**pr)])
         return api, run
+
+    def finish(self, rc, said="op-merge #7: merged fffffffff"):
+        _, out_f, rc_f, _ = dispatch.repair_merge_files("AA-9")
+        out_f.write_text(said + "\n")
+        rc_f.write_text(f"{rc}\n")
 
     def issue(self, **kw):
         return {"id": "u-9", "identifier": "AA-9", "status": "in_review", "title": "ci-fix: abc1234 — main is red",
@@ -1007,7 +1018,45 @@ class MergeMainRepairs(unittest.TestCase):
         api, run = self.run_merge(self.issue())
         self.assertTrue(run.call_args.args[0][0].endswith("architect/op-merge.sh"))
         self.assertEqual(run.call_args.args[0][1:], ["7"])
-        api.write.assert_called_once()
+        api.write.assert_not_called()  # it is still running; a later sweep reports it
+
+    def test_a_finished_merge_is_reported_and_not_started_again(self):
+        self.run_merge(self.issue())
+        self.finish(0)
+        api, run = self.run_merge(self.issue())
+        run.assert_not_called()
+        self.assertEqual(api.write.call_args.args[:2], ("POST", "/issues/u-9/comments"))
+        self.assertFalse(any(f.exists() for f in dispatch.repair_merge_files("AA-9")))
+
+    def test_a_merge_still_running_is_not_started_twice(self):
+        self.run_merge(self.issue())
+        with mock.patch.object(dispatch, "landing_alive", return_value=True):
+            _, run = self.run_merge(self.issue())
+        run.assert_not_called()
+
+    def test_a_merge_that_died_without_a_result_starts_again(self):
+        self.run_merge(self.issue())
+        _, run = self.run_merge(self.issue())
+        run.assert_called_once()
+
+    def test_a_hung_merge_is_killed_unless_it_is_queued_for_a_slot(self):
+        self.run_merge(self.issue())
+        pid_f, _, _, stamp = dispatch.repair_merge_files("AA-9")
+        old = time.time() - dispatch.LAND_STALE_S - 60
+        os.utime(pid_f, (old, old))
+        with mock.patch.object(dispatch, "landing_alive", return_value=True), \
+                mock.patch.object(dispatch.os, "killpg") as kill:
+            stamp.touch()
+            self.assertTrue(dispatch.repair_merge_running("AA-9"))
+            kill.assert_not_called()
+            stamp.unlink()
+            self.assertFalse(dispatch.repair_merge_running("AA-9"))
+            kill.assert_called_once_with(999999999, 9)
+
+    def test_a_detached_command_leaves_its_output_and_exit_code(self):
+        out, rc = dispatch.VERIFY_DIR / "x.out", dispatch.VERIFY_DIR / "x.rc"
+        dispatch.start_detached(["bash", "-c", 'echo "$SAY"; exit 3'], out, rc, SAY="hi").wait(timeout=20)
+        self.assertEqual((out.read_text(), rc.read_text()), ("hi\n", "3\n"))
 
     def test_a_draft_main_repair_is_handed_to_op_merge(self):
         api, run = self.run_merge(self.issue(), isDraft=True)
@@ -1022,7 +1071,9 @@ class MergeMainRepairs(unittest.TestCase):
         run.assert_not_called()
 
     def test_a_refused_merge_writes_nothing(self):
-        api, run = self.run_merge(self.issue(), rc=1)
+        self.run_merge(self.issue())
+        self.finish(1, "op-merge #7: main-repair NOT merged early")
+        api, run = self.run_merge(self.issue())
         api.write.assert_not_called()
 
 
@@ -1492,6 +1543,21 @@ class SentinelSweep(unittest.TestCase):
         finally:
             dispatch.landing_alive = alive
         self.assertEqual(self.landed, [])
+
+    def test_time_queued_for_a_slot_does_not_make_a_landing_stale(self):
+        pid_f = dispatch.landing_files("T-1")[0]
+        pid_f.write_text("999999999 v1 V-1\n")
+        old = time.time() - dispatch.LAND_STALE_S - 60
+        os.utime(pid_f, (old, old))
+        with mock.patch.object(dispatch, "landing_alive", return_value=True), \
+                mock.patch.object(dispatch.os, "killpg") as kill:
+            dispatch.landing_stamp("T-1").touch()
+            self.assertTrue(dispatch.landing_running("T-1"))
+            kill.assert_not_called()
+            os.utime(dispatch.landing_stamp("T-1"), (old, old))
+            dispatch.landing_running("T-1")
+            kill.assert_called_once()
+        self.assertFalse(pid_f.exists() or dispatch.landing_stamp("T-1").exists())
 
     def test_a_landing_that_died_without_a_result_starts_again(self):
         self.verdict()

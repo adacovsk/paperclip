@@ -25,15 +25,20 @@ assignee write is the wake.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
 import subprocess
 import sys
+import time
+import urllib.error
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dedupe import section_claims  # noqa: E402
 from unreachable import skip_item  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -292,12 +297,14 @@ def read_board(api, project: Path, pr_heads: dict[str, str], writer_threshold: i
         c["parentId"] for c in api.issues(status="todo,in_progress,in_review")
         if c.get("parentId") and c["title"].startswith(("Review:", "Verify:", "Rebase ", "ci-fix:"))
     }
-    for parent in sorted(open_parents, key=lambda i: i["createdAt"]):
+    trees = [(p, project / ".paperclip" / "worktrees" / p["identifier"])
+             for p in sorted(open_parents, key=lambda i: i["createdAt"])]
+    trees = [(p, wt) for p, wt in trees if wt.is_dir()]
+    # Two diffs per worktree, and there are dozens: one at a time they took most of a minute.
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        changed = list(pool.map(lambda t: branch_files(t[1]), trees))
+    for (parent, _), files in zip(trees, changed):
         ident = parent["identifier"]
-        wt = project / ".paperclip" / "worktrees" / ident
-        if not wt.is_dir():
-            continue
-        files = branch_files(wt)
         for f in files:
             board.unlanded.setdefault(f, []).append(ident)
         # In flight = still being written. A branch whose PR is open holds nothing.
@@ -331,16 +338,19 @@ def keys_still_on_main(project: Path, keys: list[str]) -> dict[str, bool]:
     return present
 
 
-def run_claims(issue: dict, body: str) -> tuple[int, str]:
+def run_claims(issue: dict, body: str, listing: list[dict]) -> tuple[int, str]:
+    """section-claims.py's answer for one candidate, read from one `listing` of every task.
+
+    The script searches the server per candidate, seconds each time, and a sweep judging
+    dozens ran out its timeout on it. The listing holds every task those searches return.
+    """
     m = _SECTION.search(issue["title"]) or _SECTION.search(body)
     if not m:
         return 0, ""  # no section to claim; the title match needs one to search by
-    args = [str(COORDINATOR / "section-claims.py"), m.group(1), "--title", issue["title"],
-            "--exclude", issue["identifier"]]
-    if re.search(r"Section:\s*§[\d.]+\s*\(slice\)", body):
-        args += ["--slice", "--paths", *candidate_paths(body)]
-    out = subprocess.run(args, capture_output=True, text=True, timeout=120)
-    return out.returncode, out.stdout + out.stderr
+    is_slice = re.search(r"Section:\s*§[\d.]+\s*\(slice\)", body)
+    found = section_claims.claims(listing, m.group(1), issue["title"], issue["identifier"], CLAIM_DAYS,
+                                  datetime.now(timezone.utc), candidate_paths(body) if is_slice else None)
+    return (1 if found else 0), "".join(section_claims.claim_line(i, why) + "\n" for i, why in found)
 
 
 def pace(apply: bool) -> dict:
@@ -354,17 +364,29 @@ def pace(apply: bool) -> dict:
 
 def task_status(api, ident: str, cache: dict[str, str | None]) -> str | None:
     if ident not in cache:
-        found = [i for i in api.issues(q=ident) if i.get("identifier") == ident]
-        cache[ident] = found[0]["status"] if found else None
+        # By identifier, never `?q=`: the search scans every task and takes seconds.
+        try:
+            cache[ident] = (api.get(f"/issues/{ident}") or {}).get("status")
+        except urllib.error.HTTPError:
+            cache[ident] = None  # no such task, or unreadable: not known to be closed
     return cache[ident]
 
+
+#: How long a `done` task keeps its claim on a section: section-claims.py's own default.
+CLAIM_DAYS = 7
+EVERY_STATUS = "backlog,todo,in_progress,in_review,blocked,done,cancelled"
 
 #: A verdict's release condition as the kind of hold that carries it.
 HOLD_KINDS = {"merges": "until_merge", "opens its PR": "until_pr"}
 
 
-def promote(api, agents: dict, project: Path, pr_heads: dict[str, str]) -> tuple[int, int]:
-    """Promote backlog candidates into free Worker slots. Returns (promoted, left for the Coordinator)."""
+def promote(api, agents: dict, project: Path, pr_heads: dict[str, str],
+            stop_at: float | None = None) -> tuple[int, int]:
+    """Promote backlog candidates into free Worker slots. Returns (promoted, left for the Coordinator).
+
+    No candidate is started past `stop_at` (monotonic seconds): this is the sweep's last
+    long step, and a sweep killed inside it loses the Coordinator wake that follows.
+    """
     knobs = pace(apply=not api.dry_run)
     if not knobs:
         print("promote pace-scale unreadable — promotion left to the Coordinator", flush=True)
@@ -390,11 +412,17 @@ def promote(api, agents: dict, project: Path, pr_heads: dict[str, str]) -> tuple
         return 0, 0
     board = read_board(api, project, pr_heads, knobs.get("writer_threshold", 2))
 
+    listing = api.issues(status=EVERY_STATUS)
+
     promoted = judged = 0
     statuses: dict[str, str | None] = {}
     for issue in backlog:
         with skip_item(f"promote {issue['identifier']}"):
             if promoted >= budget:
+                break
+            if stop_at is not None and time.monotonic() >= stop_at:
+                print(f"promote {issue['identifier']}: it and later candidates wait for the next sweep "
+                      "(run time budget)", flush=True)
                 break
             full = api.get(f"/issues/{issue['id']}")
             body = full.get("description") or ""
@@ -402,7 +430,7 @@ def promote(api, agents: dict, project: Path, pr_heads: dict[str, str]) -> tuple
             keys = removes_keys(body)
             refs = {t for t in _TASK_REF.findall(body) if t != issue["identifier"]}
             closed = {t for t in refs if task_status(api, t, statuses) in ("done", "cancelled")}
-            v = judge(issue, body, board, run_claims(issue, body), keys_still_on_main(project, keys), closed,
+            v = judge(issue, body, board, run_claims(issue, body, listing), keys_still_on_main(project, keys), closed,
                       ancestors)
             ident = issue["identifier"]
             if v.action == "judgment":

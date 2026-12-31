@@ -61,6 +61,7 @@ class Candidates(unittest.TestCase):
         self.assertFalse(dedupe.is_candidate(task("AA-2", "Backlog low — 3 of 12"), NOW))
         spec = importlib.util.spec_from_file_location("issue_links", Path(dedupe.__file__).with_name("issue_links.py"))
         issue_links = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = issue_links  # a dataclass looks its module up there
         spec.loader.exec_module(issue_links)
         self.assertFalse(dedupe.is_candidate(task("AA-3", issue_links.ORPHAN_TITLE), NOW))
 

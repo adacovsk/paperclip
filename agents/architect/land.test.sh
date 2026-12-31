@@ -40,6 +40,7 @@ stub gh "case \"\$1 \$2\" in
       *) [ -e $DIR/draft ] || cat $DIR/open-pr 2>/dev/null ;;
     esac ;;
 esac"
+export LAND_SEM_DIR="$DIR/sem"
 export LAND_RELAUNCH="$DIR/relaunch" LAND_FRESHNESS="$DIR/fresh" LAND_CV="$DIR/cv" LAND_STATUS="$DIR/status" \
        LAND_GH="$DIR/gh" LAND_GATE="$DIR/gate" LAND_BODY="$DIR/body" LAND_BODY_CHECK="$DIR/check" \
        LAND_LOCAL="$DIR/local"

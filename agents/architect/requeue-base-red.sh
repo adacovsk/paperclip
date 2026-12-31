@@ -117,11 +117,10 @@ api() { # method path [json]
 
 # Prints "<uuid> <status> <assigneeAgentId|->" for an exact identifier match.
 lookup() {
-  api GET "/issues?q=$1" | python3 -c '
+  api GET "/issues/$1" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-d = d if isinstance(d, list) else d.get("issues", [])
-for i in d:
+for i in d if isinstance(d, list) else [d]:
     if i.get("identifier") == sys.argv[1]:
         print(i["id"], i.get("status"), i.get("assigneeAgentId") or "-")
         break' "$1"
@@ -130,7 +129,7 @@ for i in d:
 # Prints "<uuid> blocked <assigneeAgentId|-> <identifier>" for the newest
 # blocked issue titled `Verify: <task>` (and not `Verify: <task>0…`).
 lookup_verify() {
-  api GET "/issues?q=$1" | python3 -c '
+  api GET "/issues?status=blocked" | python3 -c '
 import json, re, sys
 d = json.load(sys.stdin)
 d = d if isinstance(d, list) else d.get("issues", [])
