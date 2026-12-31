@@ -1019,6 +1019,10 @@ check "prompt offers INCONCLUSIVE"                 "$(grep -c 'PASS | FAIL | SUP
 # came back INCONCLUSIVE at cargo test --lib and fell through to the local queue.
 check "prompt adds swap before the gates"          "$(grep -c 'swapon /swapfile-verify' "$DIR/launch.cmd")" 1
 check "prompt reads a signal 9 kill as not judged" "$(grep -c 'killed by signal 9 with no compiler error judged' "$DIR/launch.cmd")" 1
+# A resolve verify starts on a branch that predates main, setup hook included, so
+# only a re-run after the rebase puts Python at the pins the guards need.
+check "prompt re-runs the setup hook before the guards" \
+  "$(grep -c 'session-start\.sh.*Then:.*bash scripts/verify\.sh' "$DIR/launch.cmd")" 1
 rm -f "$CLOUD_VERIFY_DIR"/AA-43.*
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

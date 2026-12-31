@@ -301,7 +301,12 @@ ${sync_text}
    'fix: <what>' with a 'Stage: architect' line. Still red after ${cap} rounds
    -> result: FAIL.
 
-4. Non-Rust guards:  PYTHONPATH=scripts bash scripts/verify.sh
+4. Non-Rust guards. First, on the tree you now have, run the setup hook again:
+     bash .claude/hooks/session-start.sh
+   The one that ran at startup came from the branch as launched, and an old one
+   keeps a Pillow and numpy newer than the pins, so the asset build redraws files
+   nobody touched and the guards fail for nothing. Then:
+     PYTHONPATH=scripts bash scripts/verify.sh
    Fix what it flags in the task's files, commit, re-run. Same limits.
 
 5. LAST: if any commit since your last step-2 run touched a .rs file (a step-4
