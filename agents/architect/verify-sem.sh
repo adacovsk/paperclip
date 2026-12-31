@@ -22,7 +22,9 @@
 # waiting behind them is the stall the bound was never meant to cause.
 #
 # The lock is an flock on fd 9, held by this shell while the command runs as
-# its child, so the kernel frees the slot when this process dies.
+# its child, so the kernel frees the slot when this process dies. The command
+# does not inherit it: a daemon it leaves behind (git's credential cache, under
+# a push) would keep the slot, and everyone queued for it would wait for good.
 # VERIFY_SEM_SLOTS=0 disables the wait, and a box without flock runs unbounded
 # rather than failing the gate.
 #
@@ -86,7 +88,7 @@ main() {
     [ "$waited" -gt 0 ] && echo "verify-sem: got a slot after ${waited}s." >&2
     export VERIFY_SEM_HELD=1
   fi
-  "$@"
+  "$@" 9>&-
 }
 
 main "$@"; exit $?

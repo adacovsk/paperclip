@@ -1885,6 +1885,9 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
     # Started after the loop, oldest result first: in listing order, a standing queue
     # gave every slot to newer tasks and a green build waited until it went stale.
     ready: list[tuple[float, dict, dict]] = []
+    # Tended last: each costs a process census, a second or more under load. With eighty
+    # builds out that is minutes, and a sweep killed at its timeout here had landed nothing.
+    building: list[tuple[dict, str, bool]] = []
     for verify in verifies:
         with skip_item(f"sentinel {verify['identifier']}"):
             repair = not verify.get("parentId")
@@ -1901,7 +1904,7 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
                 code, mtime = path.read_text().strip(), path.stat().st_mtime
             except OSError:
                 if not seeding:
-                    tend_launch(api, agents, verify, parent, held=mine)
+                    building.append((verify, parent, mine))
                 continue  # no result yet: the build is out, or the Architect has not launched it
             key = f"{code}|{mtime}"
             if state.get(verify["identifier"]) == key:
@@ -2000,6 +2003,9 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
             start_landing(api, verify, parent_issue)
     state.setdefault("_seeded", "1")
     save_state("sentinels.json", state, api.dry_run)
+    for verify, parent, mine in building:
+        with skip_item(f"sentinel {verify['identifier']}"):
+            tend_launch(api, agents, verify, parent, held=mine)
 
 
 def built_head(parent: str, cloud: bool) -> str | None:
@@ -2251,7 +2257,12 @@ def last_moved(*files: Path) -> float:
 
 def landing_alive(pid: int, script: str = "land.sh") -> bool:
     try:
-        return script.encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        if cmdline:
+            return script.encode() in cmdline
+        # Empty while the process is still in exec, as one started a moment ago can be,
+        # and for a zombie. Only the zombie is dead.
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
     except OSError:
         return False
 
@@ -2460,10 +2471,10 @@ def tend_launch(api: Api, agents: dict, verify: dict, parent: str, held: bool = 
     and a local one under two minutes old (its log) while its chain starts.
     """
     log = VERIFY_DIR / f"{parent}.log"
+    if watcher_alive(parent):  # first: one file read, where the census below lists every process
+        return  # building, or held at launch-gate.sh with no launch recorded yet
     if local_build_alive(parent) or (log.exists() and time.time() - log.stat().st_mtime < 120):
         return  # a fresh log is a local launch the census may not see yet
-    if watcher_alive(parent):
-        return  # building, or held at launch-gate.sh with no launch recorded yet
     launched = VERIFY_DIR / f"{parent}.cloud.launched"
     if not launched.exists():
         if held:
