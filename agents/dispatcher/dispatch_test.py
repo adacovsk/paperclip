@@ -1782,6 +1782,35 @@ class LandingOrder(unittest.TestCase):
         dispatch.route_sentinels(api, {"Architect": "arch"}, Path(self.tmp.name))
         self.assertEqual(self.landed, ["T-2", "T-3", "T-1"])
 
+    def test_landings_start_before_the_builds_still_out_are_tended(self):
+        # A run killed at its timeout while tending has already started its landings.
+        verifies = [{**SentinelLiveness.VERIFY, "id": f"v{n}", "identifier": f"V-{n}", "parentId": f"p{n}"}
+                    for n in (1, 2)]
+        for name, text in (("T-2.exit", "0\n"), ("T-2.base", self.MAIN + "\n"), ("T-2.cloud.verdict", "result: PASS\n")):
+            (dispatch.VERIFY_DIR / name).write_text(text)
+        api = SweepApi(issues=verifies)
+        api.get = lambda path, inner=api.get: (
+            {"id": path[-2:], "identifier": f"T-{path[-1]}", "title": "x", "status": "in_review"}
+            if path.startswith("/issues/p") else inner(path))
+        with mock.patch.object(dispatch, "tend_launch", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            dispatch.route_sentinels(api, {"Architect": "arch"}, Path(self.tmp.name))
+        self.assertEqual(self.landed, ["T-2"])
+
+    def test_a_live_watcher_is_seen_without_a_process_census(self):
+        with mock.patch.object(dispatch, "watcher_alive", return_value=True), \
+                mock.patch.object(dispatch, "local_build_alive") as census:
+            dispatch.tend_launch(SweepApi(), {"Architect": "arch"}, SentinelLiveness.VERIFY, "T-1")
+        census.assert_not_called()
+
+    def test_a_landing_still_in_exec_is_alive(self):
+        proc = {"cmdline": b"", "stat": "7 (bash) R 1 7"}
+        with mock.patch.object(dispatch.Path, "read_bytes", lambda p: proc[p.name]), \
+                mock.patch.object(dispatch.Path, "read_text", lambda p: proc[p.name]):
+            self.assertTrue(dispatch.landing_alive(7))
+            proc["stat"] = "7 (bash) Z 1 7"
+            self.assertFalse(dispatch.landing_alive(7))
+
 
 class MainRepairSentinel(SentinelSweep):
     """A parentless `ci-fix:` main-repair: its sentinel is keyed by its own identifier."""

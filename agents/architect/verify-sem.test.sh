@@ -56,6 +56,12 @@ wait "$holder" "${waiters[@]}"
 check "waiters are served in arrival order" "$(tr -d '\n' < "$D/order")" "1234"
 check "no ticket is left behind" "$(ls -A "$D/sem/queue" | wc -l | tr -d ' ')" "0"
 
+# --- a daemon the command leaves behind does not keep the slot ------------------
+sem env VERIFY_SEM_SLOTS=1 "$SEM" bash -c 'setsid sleep 20 >/dev/null 2>&1 </dev/null & echo $! > "$0"' "$D/daemon" 2>/dev/null
+out="$(sem env VERIFY_SEM_SLOTS=1 timeout 6 "$SEM" echo ran 2>/dev/null)"
+check "a daemon left by the command does not keep the slot" "$out" "ran"
+kill "$(cat "$D/daemon")" 2>/dev/null
+
 # --- a second slot is used past a held first one ------------------------------
 ( exec 9>"$D/sem/slot-1.lock"; flock 9; sleep 3 ) &
 holder=$!
