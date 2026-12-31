@@ -125,5 +125,25 @@ bash "$R" "$ID" pr-merged >/dev/null 2>&1
   && ok "a reap with no live build still writes 100" \
   || fail "no sentinel written when there was no live build"
 
+# --- 6. a cloud verify's watcher is stopped, and only this task's -----------
+mkdir -p "$D/bin"
+cat > "$D/bin/systemctl" <<STUB
+#!/usr/bin/env bash
+case "\$*" in
+  *"list-units"*"cloudwatch-AA-1006-*"*) echo "cloudwatch-AA-1006-17.scope loaded active running x" ;;
+  *" stop "*) echo "\${*: -1}" >> "$D/stopped" ;;
+  *is-active*) exit 3 ;;
+esac
+STUB
+chmod +x "$D/bin/systemctl"
+ID=AA-1006; rm -f "$S/$ID.exit"
+out="$(PATH="$D/bin:$PATH" bash "$R" "$ID" pr-merged 2>&1)"
+[ "$(cat "$D/stopped" 2>/dev/null)" = "cloudwatch-AA-1006-17.scope" ] \
+  && ok "the task's cloud watcher is stopped" || fail "watcher not stopped: $out"
+[ "$(cat "$S/$ID.exit" 2>/dev/null)" = "100" ] && ok "  ...and the sentinel is 100" || fail "no sentinel for a reaped watcher"
+rm -f "$D/stopped"
+PATH="$D/bin:$PATH" bash "$R" "$ID" pr-merged --dry-run >/dev/null 2>&1
+[ ! -e "$D/stopped" ] && ok "--dry-run stops no watcher" || fail "--dry-run stopped a watcher"
+
 echo
 [ "$fails" -eq 0 ] && { echo "PASS"; exit 0; } || { echo "FAIL ($fails)"; exit 1; }

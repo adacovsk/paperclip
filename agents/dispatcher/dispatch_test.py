@@ -1690,6 +1690,27 @@ class SentinelLiveness(unittest.TestCase):
         self.assertEqual(self.route(later), [])
 
 
+class LandingOrder(unittest.TestCase):
+    MAIN = SentinelSweep.MAIN
+    setUp, tearDown = SentinelSweep.setUp, SentinelSweep.tearDown
+
+    def test_the_oldest_green_result_lands_first(self):
+        verifies = []
+        for n, age in ((1, 10), (2, 5000), (3, 900)):
+            verifies.append({**SentinelLiveness.VERIFY, "id": f"v{n}", "identifier": f"V-{n}", "parentId": f"p{n}"})
+            for name, text in ((f"T-{n}.exit", "0\n"), (f"T-{n}.base", self.MAIN + "\n"),
+                               (f"T-{n}.cloud.verdict", "result: PASS\n")):
+                (dispatch.VERIFY_DIR / name).write_text(text)
+            at = time.time() - age
+            os.utime(dispatch.VERIFY_DIR / f"T-{n}.exit", (at, at))
+        api = SweepApi(issues=verifies)
+        api.get = lambda path, inner=api.get: (
+            {"id": path[-2:], "identifier": f"T-{path[-1]}", "title": "x", "status": "in_review"}
+            if path.startswith("/issues/p") else inner(path))
+        dispatch.route_sentinels(api, {"Architect": "arch"}, Path(self.tmp.name))
+        self.assertEqual(self.landed, ["T-2", "T-3", "T-1"])
+
+
 class MainRepairSentinel(SentinelSweep):
     """A parentless `ci-fix:` main-repair: its sentinel is keyed by its own identifier."""
 

@@ -116,7 +116,11 @@ resolve() {
   # Step 0's conflict rule: offload the un-rebased head in resolve mode, once.
   [ ! -e "$S/$task.cloud.resolve" ] || model "conflicts with origin/main and a resolve verify was already tried"
   rm -f "$S/$task.exit"
-  if CLOUD_VERIFY_RESOLVE=1 "$CV" offload "$task" "$branch" "$verify" >/dev/null 2>&1; then
+  # offload deletes the main-repair marker unless told again, and a repair without
+  # it waits at the launch gate for the green main it exists to restore.
+  local repair=""
+  [ ! -e "$S/$task.cloud.main-repair" ] || repair=1
+  if CLOUD_VERIFY_MAIN_REPAIR="$repair" CLOUD_VERIFY_RESOLVE=1 "$CV" offload "$task" "$branch" "$verify" >/dev/null 2>&1; then
     say "conflicts with origin/main; sent to the cloud lane in resolve mode"; exit 2
   fi
   echo 0 > "$S/$task.exit"

@@ -21,7 +21,7 @@ CALLS="$DIR/calls"
 stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$DIR/$1"; chmod +x "$DIR/$1"; }
 stub relaunch 'echo "relaunch-verify $1: ${RELAUNCH_SAYS:-land}"; exit ${RELAUNCH_RC:-3}'
 stub fresh 'exit ${CODE_MOVED:-1}'
-stub cv "echo \"cv \${CLOUD_VERIFY_RESOLVE:-0} \$*\" >> $CALLS; exit \${CV_RC:-0}"
+stub cv "echo \"cv \${CLOUD_VERIFY_RESOLVE:-0} \$*\${CLOUD_VERIFY_MAIN_REPAIR:+ repair}\" >> $CALLS; exit \${CV_RC:-0}"
 stub status "echo \"status \$*\" >> $CALLS"
 stub gate "echo \"gate \$*\" >> $CALLS; exit \${GATE_RC:-0}"
 stub body 'printf "## What changed\n- work\n\n## Verification\n- cargo sentinel: 0\n"'
@@ -89,6 +89,11 @@ check "  and no push or PR" "$(called pr-create)" 0
 green; r=$(RELAUNCH_RC=1 RELAUNCH_SAYS="neither rebase nor merge onto origin/main succeeds" run)
 check "conflict -> resolve offload, 2" "$r" 2
 check "  offloaded with CLOUD_VERIFY_RESOLVE=1" "$(called 'cv 1 offload T-1 task/T-1 T-9')" 1
+check "  not as a main-repair" "$(called 'T-9 repair')" 0
+green; : > "$S/T-1.cloud.main-repair"
+r=$(RELAUNCH_RC=1 RELAUNCH_SAYS="neither rebase nor merge onto origin/main succeeds" run)
+check "a main-repair's conflict is offloaded as one" "$(called 'cv 1 offload T-1 task/T-1 T-9 repair')" 1
+rm -f "$S/T-1.cloud.main-repair"
 green; : > "$S/T-1.cloud.resolve"
 r=$(RELAUNCH_RC=1 RELAUNCH_SAYS="neither rebase nor merge onto origin/main succeeds" run)
 check "conflict after a resolve -> 1" "$r" 1

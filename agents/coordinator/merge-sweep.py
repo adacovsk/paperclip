@@ -89,7 +89,10 @@ def git_ok(project: Path, *args: str) -> bool:
 
 
 def merged_prs(project: Path) -> list[dict]:
+    # By last update, which a merge is: the default order is by creation, and an old
+    # PR merged late fell outside the window, leaving its task in_review for good.
     out = run(project, "gh", "pr", "list", "--state", "merged", "--limit", "500",
+              "--search", "sort:updated-desc",
               "--json", "number,headRefName,headRefOid,mergeCommit", check=True).stdout
     return json.loads(out)
 

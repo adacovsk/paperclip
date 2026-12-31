@@ -1133,7 +1133,7 @@ def ready_prs(prs: list[dict]) -> list[dict]:
 def merged_pr_numbers(project: Path) -> dict[str, int]:
     """Recently merged PRs as {head branch: number}."""
     out = subprocess.run(
-        ["gh", "pr", "list", "--state", "merged", "--limit", "300", "--json", "headRefName,number,state,baseRefName"],
+        ["gh", "pr", "list", "--state", "merged", "--limit", "300", "--search", "sort:updated-desc", "--json", "headRefName,number,state,baseRefName"],
         cwd=project, capture_output=True, text=True, timeout=60, check=True,
     ).stdout
     return by_head(json.loads(out), "number")
@@ -1872,6 +1872,9 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
         v for owner in owners for v in api.issues(status="in_review,blocked", assigneeAgentId=owner)
         if stage_of(v) == "verify" and (v.get("parentId") or is_main_repair(v))
     ]
+    # Started after the loop, oldest result first: in listing order, a standing queue
+    # gave every slot to newer tasks and a green build waited until it went stale.
+    ready: list[tuple[float, dict, dict]] = []
     for verify in verifies:
         with skip_item(f"sentinel {verify['identifier']}"):
             repair = not verify.get("parentId")
@@ -1928,7 +1931,7 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
                     and (verdict or local_landable(parent)):
                 said = landing_handed_back(parent, verify)
                 if said is None:
-                    start_landing(api, verify, parent_issue)
+                    ready.append((mtime, verify, parent_issue))
                     continue  # not recorded: the next sweep reads the result
                 action, why = "wake", f"{why}; land.sh handed it back ({said})"
             elif action in ("retry", "fresh"):
@@ -1982,6 +1985,9 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
             else:
                 print(f"sentinel {verify['identifier']}: settled ({why})", flush=True)
             state[verify["identifier"]] = key
+    for _, verify, parent_issue in sorted(ready, key=lambda r: r[0]):
+        with skip_item(f"sentinel {verify['identifier']}"):
+            start_landing(api, verify, parent_issue)
     state.setdefault("_seeded", "1")
     save_state("sentinels.json", state, api.dry_run)
 
@@ -2912,7 +2918,12 @@ def sweep_issue_links(api: Api, project: Path, agents: dict) -> None:
     state = load_state("issue-links.json")
     if time.time() - state.get("at", 0) < ISSUE_LINKS_SCAN_INTERVAL:
         return
-    issue_links.sweep(api, project, agents.get("Planner"))
+    # Contained: its one task filing was refused once, and that ended seven sweeps
+    # in a row before any later step ran. The state is saved only on success.
+    with skip_item("issue-links") as step:
+        issue_links.sweep(api, project, agents.get("Planner"))
+    if step.skipped:
+        return
     save_state("issue-links.json", {"at": time.time()}, api.dry_run)
 
 

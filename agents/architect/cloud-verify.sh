@@ -1024,11 +1024,14 @@ accept_superseded() {
   base="$(cat "$STATE_DIR/$TASK.base" 2>/dev/null)"
   [ -n "$lease" ] && [ -n "$base" ] || reject "launch state missing (launched-head/base)"
   work="$(git rev-parse --verify -q "$ref^")" || reject "verdict commit has no parent"
-  [ "$work" = "$lease" ] || reject "a superseded verdict must carry no commits"
   body="$(cat "$STATE_DIR/$TASK.cloud.verdict" 2>/dev/null)"
   sha="$(field "$body" superseded-by)"
   [ -n "$sha" ] || reject "superseded verdict names no superseded-by commit"
   git fetch -q origin main 2>/dev/null || true
+  # The verdict sits on the launched head, or on main itself when the VM had
+  # already moved there to compare. Neither carries work of the VM's own.
+  [ "$work" = "$lease" ] || git merge-base --is-ancestor "$work" origin/main 2>/dev/null \
+    || reject "a superseded verdict must carry no commits"
   sha="$(git rev-parse --verify -q "$sha^{commit}")" || reject "superseded-by commit is unknown here"
   git merge-base --is-ancestor "$sha" origin/main 2>/dev/null || reject "superseded-by $sha is not on origin/main"
   task_files="$(git diff --name-only "$base" "$lease" | grep -v '^assets/schemas/')"

@@ -440,6 +440,12 @@ def allocate_and_assign(api, agents: dict, project: Path, issue: dict, body: str
         return False
     if not re.search(r"(?m)^worktree:", body):
         body = f"worktree: {wt}\nbranch:   {branch}\n\n{body}"
+    # Judging and the worktree take long enough for the Coordinator to dispatch the
+    # task itself. Writing `todo` over its started run left the run unable to hand on.
+    now = api.get(f"/issues/{issue['id']}")
+    if now["status"] != "backlog" or now.get("assigneeAgentId") or now.get("executionRunId"):
+        print(f"promote {ident}: skipped, it moved to {now['status']} while being judged", flush=True)
+        return False
     api.write("PATCH", f"/issues/{issue['id']}",
               {"description": body, "status": "todo",
                "comment": "Promoted backlog -> todo by the Dispatcher: section-claims clean, no "

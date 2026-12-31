@@ -868,6 +868,9 @@ printf 'CLOUD-VERIFY-V2\nresult: SUPERSEDED\nsuperseded-by: %s\n' "$ONTO" > "$CL
 superseded AA-92;                               check "superseded verdict carrying commits -> rejected" "$?" 1
 check "  ...for that reason (AA-92)" "$(why AA-92 'must carry no commits')" 1
 
+setup_resolve AA-95; supersede AA-95 "$ONTO"; g checkout -q --detach "$ONTO"; publish AA-95
+superseded AA-95;                               check "superseded verdict on main's own tip -> accepted" "$?" 0
+
 setup_resolve AA-93; g checkout -q --detach "$ONTO"; commit src/a.rs "fn off_main() {}" side
 SIDE="$(g rev-parse HEAD)"; supersede AA-93 "$SIDE"
 superseded AA-93;                               check "superseded-by not on origin/main -> rejected" "$?" 1
