@@ -4,6 +4,7 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _spec = importlib.util.spec_from_file_location("reap", Path(__file__).with_name("reap.py"))
 reap = importlib.util.module_from_spec(_spec)
@@ -75,6 +76,39 @@ class TaskLocals(unittest.TestCase):
     def test_cloud_verify_attempts_are_dropped_unpushed(self):
         acts, _ = self.plan(local("cloud-verify/AA-1/abc"), "done")
         self.assertEqual(kinds(acts), [("delete-local", "cloud-verify/AA-1/abc")])
+
+
+class MergedWorktrees(unittest.TestCase):
+    MERGED = {"task/AA-1": [{"state": "MERGED"}]}
+
+    def plan(self, b, status="in_review", prs=None, idle=reap.MERGED_IDLE):
+        with mock.patch.object(reap, "idle_for", return_value=idle):
+            return reap.plan_merged_worktrees(REPO, [b], {"AA-1": task(status)}, self.MERGED if prs is None else prs, NOW)
+
+    def test_only_the_worktree_goes(self):
+        acts, kept = self.plan(local("task/AA-1", "/wt"))
+        self.assertEqual((kinds(acts), kept), ([("remove-worktree", "/wt")], []))
+        self.assertIsNone(acts[0].task)  # a task here would reap its live build
+
+    def test_any_other_status_is_left(self):
+        for status in ("backlog", "todo", "in_progress", "blocked", "done", "cancelled"):
+            self.assertEqual(self.plan(local("task/AA-1", "/wt"), status), ([], []))
+
+    def test_an_unmerged_or_reopened_pr_is_left(self):
+        for states in ([], ["CLOSED"], ["OPEN"], ["MERGED", "OPEN"]):
+            prs = {"task/AA-1": [{"state": s} for s in states]}
+            self.assertEqual(self.plan(local("task/AA-1", "/wt"), prs=prs), ([], []))
+
+    def test_a_recently_used_worktree_is_left(self):
+        self.assertEqual(self.plan(local("task/AA-1", "/wt"), idle=reap.MERGED_IDLE - 1), ([], []))
+
+    def test_a_dirty_worktree_is_kept_and_reported(self):
+        acts, kept = self.plan(local("task/AA-1", "/wt", dirty=True))
+        self.assertEqual(acts, [])
+        self.assertIn("uncommitted", kept[0])
+
+    def test_a_branch_without_a_worktree_has_nothing_to_remove(self):
+        self.assertEqual(self.plan(local("task/AA-1")), ([], []))
 
 
 class TaskRemotes(unittest.TestCase):
