@@ -250,6 +250,17 @@ class Writers(unittest.TestCase):
         self.git("worktree", "add", "-q", "-b", f"task/{ident}", str(wt), "main")
         return wt
 
+    def test_a_missing_worktree_returns_on_its_own_branch(self):
+        self.git("remote", "add", "origin", str(self.project))
+        wt = self.worktree("AA-1")
+        self.write(wt, "data/kept.json", "{}\n")
+        self.commit(wt)
+        self.git("worktree", "remove", str(wt))
+        promote.allocate(self.project, "AA-1")
+        self.assertTrue((wt / "data/kept.json").exists())
+        promote.allocate(self.project, "AA-2")  # no branch yet: cut from main
+        self.assertFalse((wt.parent / "AA-2" / "data/kept.json").exists())
+
     def board(self, *idents):
         parents = [{"id": i, "identifier": i, "title": i, "status": "in_progress", "createdAt": i} for i in idents]
         api = types.SimpleNamespace(issues=lambda **_: parents, get=lambda _: {})

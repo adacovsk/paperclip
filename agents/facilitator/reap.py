@@ -7,9 +7,10 @@ stayed forever: local worktrees, local and remote branches, cloud-verify refs,
 completed cloud sessions, verify cache files, and cloud watchers still waiting on
 a verdict nobody will read. This module is the one place that clears them.
 
-Every rule turns on the TASK being finished (`done` or `cancelled`), never on age
-or process liveness alone, and nothing here touches a live task. What would lose
-work is never deleted: a dirty worktree is reported and left, and a task branch
+Every rule but one turns on the TASK being finished (`done` or `cancelled`), never on
+age or process liveness alone. The exception is a task left `in_review` after its PR
+merged, because its branch has commits merge-sweep.py cannot match to main: its idle,
+clean worktree goes and its branch stays. What would lose work is never deleted: a dirty worktree is reported and left, and a task branch
 with commits found nowhere else is pushed to origin before its local copy goes.
 
     reap.py                 report what it would do (no writes)
@@ -48,6 +49,9 @@ WATCH_GRACE = float(os.environ.get("REAP_WATCH_GRACE_SECONDS", 86400))
 #: without a merged PR. The idle check keeps a worktree just cut from main, which
 #: also adds nothing, from being removed under the operator starting work in it.
 OP_IDLE = float(os.environ.get("REAP_OP_IDLE_SECONDS", 86400))
+#: A merged task's worktree idle this long is removed while the task is still in
+#: review. The idle check leaves a tree someone is still settling alone.
+MERGED_IDLE = float(os.environ.get("REAP_MERGED_IDLE_SECONDS", 86400))
 #: Destructive actions per sweep. A worktree removal can take seconds and the
 #: Dispatcher's run is bounded, so a backlog drains over several sweeps.
 LIMIT = int(os.environ.get("REAP_LIMIT", 40))
@@ -243,6 +247,31 @@ def plan_task_locals(repo: Path, branches: list[Local], tasks: dict, prs: dict,
         if b.worktree:
             acts.append(Action("remove-worktree", str(b.worktree), f"task {tasks[ident]['status']}", repo, ident))
         acts.append(Action("delete-local", b.branch, f"task {tasks[ident]['status']}", repo, ident))
+    return acts, kept
+
+
+def plan_merged_worktrees(repo: Path, branches: list[Local], tasks: dict, prs: dict,
+                          now: float) -> tuple[list[Action], list[str]]:
+    """Worktrees of task/* branches whose PR merged while the task stays in review.
+
+    merge-sweep.py closes a merged task only when every commit on its branch is found
+    on main, and otherwise leaves it `in_review` for a person to settle. That takes the
+    branch, not a checkout of it, so only the worktree goes: `git worktree add <path>
+    <branch>` brings it back.
+    """
+    acts, kept = [], []
+    for b in branches:
+        ident = task_of(b.branch)
+        states = {p["state"] for p in prs.get(b.branch, [])}
+        if not b.worktree or not b.branch.startswith("task/") or "MERGED" not in states or "OPEN" in states \
+                or (tasks.get(ident) or {}).get("status") != "in_review":
+            continue
+        if b.dirty:
+            kept.append(f"{b.branch}: PR merged but uncommitted changes or an unfinished rebase/merge in {b.worktree}")
+        elif idle_for(b.worktree, now) >= MERGED_IDLE:
+            # No task on the action: execute() would reap that task's build, and a task
+            # still in review may have a live one. in_use() skips the tree instead.
+            acts.append(Action("remove-worktree", str(b.worktree), "PR merged; branch kept", repo))
     return acts, kept
 
 
@@ -453,9 +482,11 @@ def reap(project: Path, paperclip: Path, base: str, act: bool, limit: int,
         git(repo, "worktree", "prune")
         prs = pr_states(repo)
         if task_repo:
-            a, k = plan_task_locals(repo, locals_(repo, ["task/", "cloud-verify/"]), tasks, prs, now)
-            acts += a
-            kept += k
+            found = locals_(repo, ["task/", "cloud-verify/"])
+            for plan in (plan_task_locals, plan_merged_worktrees):
+                a, k = plan(repo, found, tasks, prs, now)
+                acts += a
+                kept += k
             acts += plan_task_remotes(repo, remotes(repo, ["task/", "cloud-verify/"]), tasks, prs, now)
         ops = locals_(repo, ["op/"])
         noop = {b.branch for b in ops if idle_for(b.worktree, now) >= OP_IDLE and adds_nothing(repo, b.tip)}

@@ -421,6 +421,21 @@ def promote(api, agents: dict, project: Path, pr_heads: dict[str, str]) -> tuple
     return promoted, judged
 
 
+def allocate(project: Path, ident: str) -> None:
+    """Create the task's worktree when it is missing, on its own branch when that exists.
+
+    The reaper removes a merged task's worktree and keeps the branch. A task sent
+    back after that has a branch to return to, and `worktree add -b` refuses one.
+    """
+    wt, branch = f".paperclip/worktrees/{ident}", f"task/{ident}"
+    if (project / wt).is_dir():
+        return
+    if git(project, "for-each-ref", f"refs/heads/{branch}").strip():
+        git(project, "worktree", "add", wt, branch)
+    else:
+        git(project, "worktree", "add", wt, "-b", branch, "origin/main")
+
+
 def allocate_and_assign(api, agents: dict, project: Path, issue: dict, body: str) -> bool:
     ident = issue["identifier"]
     wt, branch = f".paperclip/worktrees/{ident}", f"task/{ident}"
@@ -428,8 +443,7 @@ def allocate_and_assign(api, agents: dict, project: Path, issue: dict, body: str
         print(f"DRY promote {ident}: allocate {wt}, todo, assign Worker", flush=True)
         return True
     try:
-        if not (project / wt).is_dir():
-            git(project, "worktree", "add", wt, "-b", branch, "origin/main")
+        allocate(project, ident)
         ok = git(project / wt, "branch", "--show-current").strip() == branch
     except subprocess.SubprocessError as exc:
         ok, reason = False, str(exc)[:120]
