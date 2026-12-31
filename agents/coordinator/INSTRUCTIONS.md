@@ -729,8 +729,20 @@ closed the ticket and left the code unaddressed. Six such branches accumulated
 1,840 insertions with no path to `main`.
 
 Abandonment is a legitimate outcome and is cheap to record; silence is what costs.
-Leftover commits under a merged PR whose worth you cannot judge go to the Planner
-(a `planner` hold, note `land or drop <sha range>`), not the operator.
+**A rebased merge is not leftover work.** A PR merged from a rebased replay leaves the
+local `task/{task-id}` branch counting every commit as absent from `main`. Before raising a
+hold for it, record **Landed** under the merged PR if either test passes:
+
+- the trial merge changes nothing: `git merge-tree --write-tree origin/main task/{task-id}`
+  prints the tree `git rev-parse origin/main^{tree}` prints;
+- or every subject from `git log --no-merges --format=%s origin/main..task/{task-id}` is an
+  exact line of `git log --format=%s <merge>^1..<merge>^2`, where `<merge>` is the PR's
+  `mergeCommit`, and the branch tip was committed before the PR's `mergedAt`. This one holds
+  when the trial merge conflicts. Match against that PR's own commits, never all of `main`: a
+  common subject such as `Fix clippy` is somewhere on `main` whatever this branch did.
+
+Leftover commits under a merged PR that pass neither, and whose worth you cannot judge, go to
+the Planner (a `planner` hold, note `land or drop <sha range>`), not the operator.
 Deletion still goes through the §Worktree teardown hard gate — the disposition
 authorises it, it does not replace the ancestor check.
 
