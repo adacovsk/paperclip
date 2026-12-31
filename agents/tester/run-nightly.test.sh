@@ -20,14 +20,14 @@ mkdir -p "$HOME" "$DIR/bin"
 
 stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$1"; chmod +x "$1"; }
 stub "$DIR/bin/sccache" 'exit 0'
-stub "$DIR/bin/rustc" 'echo /nowhere'
 stub "$DIR/bin/cargo-llvm-cov" 'exit 0'
 stub "$DIR/bin/pixi" '[ "$1" = run ] && [ "$2" = tester-nightly-coverage ] || exit 1
 NIGHTLY_SCHEMA_REGEN=1 cargo llvm-cov --no-default-features --workspace --summary-only'
 stub "$DIR/bin/gh" 'exit 0'
-stub "$DIR/game-binary" 'ls saves/characters/*.json >/dev/null 2>&1 && [ -d assets ] && [ -d scripts ] && exit 0
+stub "$DIR/game-binary" 'touch "$HEADLESS_ALIVE"; sleep 0.2; rm -f "$HEADLESS_ALIVE"
+ls saves/characters/*.json >/dev/null 2>&1 && [ -d assets ] && [ -d scripts ] && [ "$TRACE_CHROME" = /dev/null ] && exit 0
 echo "ERROR game: no character to play"; exit 1'
-export CARGO_CALLS="$DIR/cargo-calls"
+export CARGO_CALLS="$DIR/cargo-calls" HEADLESS_ALIVE="$DIR/headless-alive"
 stub "$DIR/bin/cargo" "printf '%s|%s\\n' \"\${NIGHTLY_SCHEMA_REGEN:-}\" \"\$*\" >> '$CARGO_CALLS'
 if [ \"\$1\" = llvm-cov ] && [ \"\${FAIL_SCHEMA_CHECK:-0}\" = 1 ]; then
   cat <<'LOG'
@@ -46,6 +46,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 LOG
   exit 101
 fi
+[ \"\$1\" = build ] && [ \"\${FAIL_GAME_BUILD:-0}\" = 1 ] && exit 101
 [ \"\$1\" = build ] && mkdir -p target/debug && cp $DIR/game-binary \"target/debug/\${@: -1}\"
 exit 0"
 export PATH="$DIR/bin:$PATH"
@@ -55,6 +56,16 @@ repo() { git init -q --bare -b "$2" "$1.git" && git clone -q "$1.git" "$1" 2>/de
 push() { git add -A && git commit -qm "$1" && git push -q origin HEAD; }
 repo "$DIR/game" main
 mkdir -p assets scripts/smoke perf && touch assets/a scripts/smoke/basic.smoke && echo '{}' > perf/golden_character.json
+# Stands in for the project's speed check: prints what it was given, and answers as told.
+cat > scripts/perf_check.py <<'PY'
+import os, sys
+from pathlib import Path
+game, kept = Path(sys.argv[2]), Path(sys.argv[4])
+kept.mkdir(exist_ok=True)
+running = "headless" if Path(os.environ["HEADLESS_ALIVE"]).exists() else "alone"
+print(f"{sys.argv[1]} {game.is_file()} {sys.argv[3]} {kept.name} {running}")
+sys.exit(int(os.environ.get("SPEED_EXIT", "0")))
+PY
 push base
 repo "$DIR/pipeline" master
 mkdir -p agents/architect && cp -r "$HERE" agents/tester
@@ -72,6 +83,21 @@ check "no failures" "$(result 'r["headless_failures"]')" "[]"
 check "the check is current" "$(result 'r["behind"]')" "[]"
 check "main is green" "$(cat "$XDG_CACHE_HOME/paperclip-tester/last-green")" "$(git -C "$DIR/game" rev-parse HEAD)"
 check "one coverage invocation checks schemas" "$(grep -Fxc '1|llvm-cov --no-default-features --workspace --summary-only' "$CARGO_CALLS")" 1
+check "one build of the game" "$(grep -c '|build ' "$CARGO_CALLS")" 1
+check "speed is checked on that build, after the headless runs" "$(result 'r["stages"]["speed"]["report"]')" "['--game True --kept speed-reference alone']"
+check "speed" "$(result 'r["stages"]["speed"]["exit"]')" 0
+
+echo "a slower game is reported, and is not a red main"
+rm "$XDG_CACHE_HOME/paperclip-tester/last-green"
+SPEED_EXIT=3 run
+check "slower" "$(result 'r["stages"]["speed"]["exit"]')" 3
+check "main is green" "$([ -f "$XDG_CACHE_HOME/paperclip-tester/last-green" ] && echo yes || echo no)" yes
+check "the older build outlives the night" "$([ -d "$XDG_CACHE_HOME/paperclip-tester/speed-reference" ] && echo yes || echo no)" yes
+
+echo "a game that does not build has no speed"
+FAIL_GAME_BUILD=1 run
+check "not run" "$(result 'r["stages"]["speed"]["ran"]')" False
+run
 
 echo "a character the check cannot supply is its own fault, not the game's"
 rm "$XDG_CACHE_HOME/paperclip-tester/last-green"

@@ -2,7 +2,7 @@
 
 Nightly check of `origin/main`: clippy `-D warnings` in both feature sets,
 every test target, and the real game booted headless with each console
-scenario driven through it. Keep the open `test-failure` GitHub issues equal to what is
+scenario driven through it, and its speed against an older night's build. Keep the open `test-failure` GitHub issues equal to what is
 red on `main`. Nothing else.
 
 **You report; you never fix.** You do not edit code, tests or data, do not
@@ -71,6 +71,9 @@ Read `~/.cache/paperclip-tester/result.json`:
 | `stages.smoke`, `stages.scenario-<name>` | the headless runs, in parallel once `game-build` is green: `smoke` boots the game to `InGame`, each `scenario-<name>` drives the project's `scripts/smoke/<name>.smoke` through it. `cause` holds the panic and assertion lines, `log_tail` the end of the run. **Any non-zero exit but `137` is a finding**: the game exits `101` on a panic, and a crash may exit otherwise. `setup_error`, on one that did not run, says why it could not be started |
 | `headless_failures` | the red headless stages grouped as `{cause, stages}`: one entry per cause, however many runs died of it. What step 4a files from |
 
+| `stages.speed.exit` | the speed check of tonight's `game-build` against one kept from an earlier night: `0` nothing slower · `3` at least one system is over 20% slower · anything else, or not run: nothing was measured |
+| `stages.speed.report` | what it printed: the commit it compared with, and a `before ms -> after ms (+%) system` line for each slower system, worst first |
+
 The two clippy stages are `pixi.toml`'s `clippy-default` and `clippy-ci`, so a
 red one reproduces with `pixi run clippy-default` or `pixi run clippy-ci`.
 
@@ -109,6 +112,7 @@ the routine's issue `blocked`.
 Any other non-zero stage exit besides `101` is not cargo's verdict either:
 handle it like 137, and give its `log_tail`. The headless stages are the
 exception: there every non-zero exit but `137` is the game's own verdict (step 4a).
+So is `speed`, which has its own codes (step 4b).
 
 **3. Clippy: one issue per configuration.** For each clippy stage that exited
 `101`, ensure exactly one open issue titled:
@@ -166,6 +170,18 @@ merges since `last_green`. If one is already open, do not open a second: add any
 stage its `Stages:` line lacks, and otherwise leave it alone. Take no stage off
 that line, because step 5 closes the issue by it.
 
+**4b. Speed: one issue for the check.** When `speed` exited `3`, ensure exactly one
+open issue titled `Game is slower on main`. Its body holds the `sha`, the `report`
+in a code block, and the merges between the commit it compared with and `sha`,
+listed as below with that commit in place of `last_green`. If one is already open,
+update its body when a system joined or left the list. It compared two builds in
+turns on this machine and measured again before it reported, so do not discount it
+as a busy night. The older build is kept until nothing is slower than it, so the
+issue stays true until it is fixed. A slowdown the operator accepts, by closing the
+issue as not planned, is dropped by emptying
+`~/.cache/paperclip-tester/speed-reference/`: do that instead of filing it again.
+Any other non-zero exit is no verdict: put the `report` in the step-6 summary.
+
 **Merges since the last green run**, for every issue you file: if `last_green`
 is set, `git -C "$PAPERCLIP_PROJECT" log --first-parent --format='%h %s' <last_green>..<sha>`,
 keeping only merges whose diff touches `src/`, `tests/`, `assets/` or
@@ -183,11 +199,13 @@ that it is gone:
   `compile_errors` is empty;
 - a test issue, when `stages.test.complete` is `true` and the test is not in
   `failed` (it passes, or no longer exists);
+- `Game is slower on main`, when `speed` exited `0`;
 - a headless issue, when every stage on its `Stages:` line exited `0`, or did
   not run because its scenario file is gone from `origin/main`. An issue without
   that line names its one stage in the title.
 
-A stage that did not run, or exited anything but `0` or `101`, closes nothing. Closing an issue the
+A stage that did not run, or exited anything but `0` or `101`, closes nothing, and
+`speed` closes its issue on `0` alone. Closing an issue the
 Planner has labelled `roadmapped` is still correct: its roadmap bullet goes
 stale, and the Planner prunes it on its next fire.
 

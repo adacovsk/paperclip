@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The nightly check of origin/main: clippy -D warnings in both feature sets,
 # every test target with coverage and schema freshness, then the real game
-# booted headless and each console scenario driven through it. Records each
-# stage's verdict as JSON, then wakes the Tester to report them.
+# booted headless and each console scenario driven through it, then its speed
+# compared with an older night's build. Records each stage's verdict as JSON,
+# then wakes the Tester to report them.
 #
 # Runs DETACHED. The Tester launches it and ends its run; this script wakes the
 # Tester again when the result is on disk. A run that watched the build instead
@@ -24,6 +25,7 @@
 #   exit            0 once every stage ran; 96-99 = environment, no verdict
 #   <stage>-timing.html  cargo's --timings report, for a stage that asks for one
 #   result.json     written last; its presence is what the Tester reads
+#   speed-reference/ the older build of the game the speed check compares with
 #   last-green      the newest origin/main SHA on which every stage passed
 #   timings.jsonl   one line per night, never reset: the test stage's build and
 #                   run seconds, so a trend survives each run's cleanup
@@ -92,7 +94,10 @@ import json, sys
 r = json.load(open(sys.argv[1]))
 parts, found, unknown = [], False, False
 for name, st in r.get("stages", {}).items():
-    if not st.get("ran"):
+    if name == "speed":
+        # A slower game is a finding, but not a red main.
+        parts.append({0: "speed ok", 3: "speed: slower"}.get(st["exit"], "speed not measured"))
+    elif not st.get("ran"):
         unknown = True; parts.append(f"{name} not run")
     elif st["exit"] == 0:
         parts.append(f"{name} ok")
@@ -110,7 +115,8 @@ print(state); print("; ".join(parts) or f"no verdict (exit {r.get('exit')})")
 PY
 }
 
-# Every stage ran and exited 0. A stage with no exit file never ran.
+# Every stage but the speed check ran and exited 0: `last-green` narrows down which
+# merge broke a test, and a slower game breaks none. A stage with no exit file never ran.
 all_green() {
   local s
   for s in "${STAGES[@]}" "${HEADLESS[@]}"; do
@@ -179,8 +185,9 @@ sccache --start-server >/dev/null 2>&1 || true
 # night it lands with no edit here.
 #
 # ONE BUILD, PARALLEL RUNS. The binary is built once, as its own cargo-sem.sh
-# stage after the test stage (whose default-feature dependency artifacts it
-# reuses). A run is not a compile, so the runs take no cargo slot: they start the
+# stage, for these runs and for the speed check after them: hence the traced,
+# statically linked build, which can also be kept and run on a later night. The
+# headless runs send the trace it writes to /dev/null, since one is gigabytes. A run is not a compile, so the runs take no cargo slot: they start the
 # moment the build is green, HEADLESS_JOBS at a time, alongside the remaining
 # clippy stage. Each runs in its own sandbox under $STATE — the worktree's
 # `assets` and `scripts` symlinked in, its own `saves/` — because the game writes
@@ -197,7 +204,7 @@ for scenario in scripts/smoke/*.smoke; do
   [ -f "$scenario" ] || continue
   HEADLESS+=("scenario-$(basename "$scenario" .smoke)|--script scripts/smoke/$(basename "$scenario")")
 done
-STAGES=("${STAGES[@]:0:2}" "game-build||cargo build --bin $GAME_BIN" "${STAGES[@]:2}")
+STAGES=("${STAGES[@]:0:2}" "game-build||cargo build --no-default-features --features trace_chrome --bin $GAME_BIN" "${STAGES[@]:2}")
 
 # Drop the previous night's build of the project's crates before building this one.
 # Each night checks a different `main`, so cargo writes the crates' artifacts
@@ -210,9 +217,8 @@ cargo clean --workspace >> "$STATE/log" 2>&1 \
   || echo "CLEAN: could not drop the previous build; continuing" >> "$STATE/log"
 
 # Every headless run, HEADLESS_JOBS at a time. Run without cargo, so the binary
-# needs what `cargo run` would have supplied: the toolchain's and the build's
-# shared libraries (the dev profile links Bevy dynamically), and an asset root —
-# Bevy otherwise looks beside the executable.
+# needs the asset root `cargo run` would have supplied: Bevy otherwise looks
+# beside the executable.
 #
 # A run whose sandbox cannot be made is not started: the game would die of what is
 # missing, and that reads as a fault of the game when it is one of this script.
@@ -222,15 +228,14 @@ make_sandbox() {
     && ln -s "$WT/assets" "$1/assets" && ln -s "$WT/scripts" "$1/scripts"
 }
 run_headless() {
-  local bin="$WT/target/debug/$GAME_BIN" libs entry name args box running=0
-  libs="$WT/target/debug/deps:$WT/target/debug:$(rustc --print target-libdir)"
+  local bin="$WT/target/debug/$GAME_BIN" entry name args box running=0
   for entry in "${HEADLESS[@]}"; do
     name="${entry%%|*}" args="${entry#*|}" box="$STATE/headless/${entry%%|*}"
     if ! make_sandbox "$box" 2> "$STATE/$name.setup"; then continue; fi
     rm -f "$STATE/$name.setup"
     # shellcheck disable=SC2086  # $args is word-split on purpose
     ( cd "$box" && env -u DISPLAY -u WAYLAND_DISPLAY WGPU_ADAPTER_NAME=llvmpipe \
-        LD_LIBRARY_PATH="$libs" BEVY_ASSET_ROOT="$box" CARGO_MANIFEST_DIR="$box" \
+        TRACE_CHROME=/dev/null BEVY_ASSET_ROOT="$box" CARGO_MANIFEST_DIR="$box" \
         timeout "$HEADLESS_TIMEOUT" "$bin" $args > "$STATE/$name.log" 2>&1
       echo $? > "$STATE/$name.exit" ) &
     running=$((running + 1))
@@ -265,5 +270,15 @@ for stage in "${STAGES[@]}"; do
 done
 # A red build leaves the headless stages without exit files: "not run", no verdict.
 [ -n "${HEADLESS_PID:-}" ] && wait "$HEADLESS_PID"
+
+# The speed check, last and alone: it plays tonight's build and an older night's in
+# turns, and anything running beside them would be timed too. It compiles nothing,
+# but takes the build slot so that no build starts next to it. The project's script
+# decides which build is kept for later nights.
+if [ "$(cat "$STATE/game-build.exit")" = 0 ]; then
+  CARGO_SEM_PRIORITY=1 "$SEM" python3 scripts/perf_check.py \
+    --game "$WT/target/debug/$GAME_BIN" --kept "$STATE/speed-reference" > "$STATE/speed.log" 2>&1
+  echo $? > "$STATE/speed.exit"
+fi
 finish 0 "$SHA"
 exit 0
