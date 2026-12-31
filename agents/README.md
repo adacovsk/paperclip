@@ -96,7 +96,7 @@ backlog, unassigned                     ← Planner files it from the roadmap's 
         → build: cloud lane, or local chain under cargo-sem.sh
         → {parent}.exit sentinel → sentinel-callback.sh wakes the Dispatcher
         → green: land.sh in the background, or the Architect's Landing block, or the Coordinator's landing sweep
-             push (pre-push hook is the gate) → PR → {parent}.landed
+             landing gate → push → PR → {parent}.landed
         → Verify done once the open PR carries the landed head
   → operator merges the PR (a main-repair: the Dispatcher, as soon as it is pushed)
   → done                                ← merge-sweep.py, gated on every branch commit being on origin/main; reaps the build, removes worktree and branches <!-- privacy-ok: the pipeline's own scripts, not project source -->
