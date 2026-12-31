@@ -736,8 +736,10 @@ hold for it, record **Landed** under the merged PR if either test passes:
 - the trial merge changes nothing: `git merge-tree --write-tree origin/main task/{task-id}`
   prints the tree `git rev-parse origin/main^{tree}` prints;
 - or every subject from `git log --no-merges --format=%s origin/main..task/{task-id}` is an
-  exact line of `git log --format=%s origin/main`, and the branch tip was committed before the
-  PR's `mergedAt`. This one holds when the trial merge conflicts.
+  exact line of `git log --format=%s <merge>^1..<merge>^2`, where `<merge>` is the PR's
+  `mergeCommit`, and the branch tip was committed before the PR's `mergedAt`. This one holds
+  when the trial merge conflicts. Match against that PR's own commits, never all of `main`: a
+  common subject such as `Fix clippy` is somewhere on `main` whatever this branch did.
 
 Leftover commits under a merged PR that pass neither, and whose worth you cannot judge, go to
 the Planner (a `planner` hold, note `land or drop <sha range>`), not the operator.
