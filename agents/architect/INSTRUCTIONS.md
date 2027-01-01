@@ -432,7 +432,7 @@ exact head you pushed and publishes only to its own `cloud-verify/` branch.
 Before any sentinel is written, the watch checks that its commits descend from
 that head, touch only the task's files, `assets/schemas/` or declared
 out-of-scope fixes, add no `#[allow]`/`#[expect]`/`#[ignore]`, delete nothing,
-and pass `pixi run -e dev verify`; only then does it fast-forward your worktree.
+and come with a verdict recording `scripts/verify.sh = 0`; only then does it fast-forward your worktree.
 An out-of-scope fix must be declared in the verdict as
 `out-of-scope: <path> <code> <identifier> -- <message>` and meet step 4's bounds,
 checked without compiling: a qualifying code, an identifier on a `+`/`-` line of
@@ -611,17 +611,23 @@ if [ ! -f "$BASE" ] || [ "$(git rev-parse origin/main)" != "$(cat "$BASE")" ]; t
   fi
 fi
 
-# 1.9 LANDING GATE — the per-change checks no workflow runs any more: the guards,
+# 1.9 LANDING GATE — the per-change checks no workflow runs: the guards,
 #     validate_game_data, schema_regen, the scoped pytest suites and the asset
-#     bytes check. Run on the exact commit about to be pushed, from the main
-#     checkout's pixi environment (`--head` verifies that commit in a throwaway
-#     worktree). Red means no push and no PR: fix within the task's scope,
-#     commit, and land again. This is the gate, not the pre-push hook, because
-#     the hook is skipped by `--no-verify`, which the cloud offload uses.
-#     land.sh skips this when the cloud verdict records `scripts/verify.sh = 0`;
-#     here it runs on the landing slot pool, not the one self-checks fill.
-( cd "$PAPERCLIP_PROJECT" && VERIFY_SEM_DIR="/tmp/verify-sem-$(id -u)-land" VERIFY_SEM_SLOTS=1 pixi run -e dev verify --head "$(git -C "$WORKTREE" rev-parse HEAD)" ) \
-  || { echo "LANDING GATE FAILED: scripts/verify.sh is red on task/{task-id} — fix, commit, land again; no PR opened"; exit 1; }
+#     bytes check (`scripts/verify.sh`). They never run on this machine. A cloud
+#     verdict that records `scripts/verify.sh = 0` for exactly this head is the
+#     answer. Any other head (step 1 committed, or 1.5 merged main) goes out for a
+#     gate-only run and this run ends: land.sh lands it when the gate is green, and
+#     a red gate comes back to you as a red sentinel. A commit of your own that
+#     touches what cargo builds needs the full verify, so leave GATE_ONLY off.
+if [ "$(cat "$VERIFY_DIR/{task-id}.cloud.head" 2>/dev/null)" != "$(git rev-parse HEAD)" ] \
+   || ! grep -qE '^cmd: .*scripts/verify\.sh( .*)? = 0$' "$VERIFY_DIR/{task-id}.cloud.verdict"; then
+  cp "$VERIFY_DIR/{task-id}.cloud.verdict" "$VERIFY_DIR/{task-id}.cloud.built-verdict" 2>/dev/null
+  printf '%s' "${VERIFY_NOTE:-}" > "$VERIFY_DIR/{task-id}.cloud.built-note"
+  CLOUD_VERIFY_GATE_ONLY=1 "$HOME/code/paperclip/agents/architect/cloud-verify.sh" offload "{task-id}" "task/{task-id}" "{verify-task-id}" \
+    || { echo "the cloud lane refused the landing gate (its last line says why) — comment + escalate to operator"; exit 1; }
+  echo "landing gate sent to the cloud lane; a later wake lands it"
+  exit 0
+fi
 
 # 2. Make sure we're on the right GitHub account.
 gh auth switch --user "${PAPERCLIP_GH_USER:?set PAPERCLIP_GH_USER to your repo's write account}"

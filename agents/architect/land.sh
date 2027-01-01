@@ -27,13 +27,13 @@
 #         landing keeps that body, appends what the build established, and marks
 #         it ready; there is no Paperclip task to generate a body from.
 # Exit:   0  landed: the branch is pushed and a ready-for-review PR for it exists
-#         2  not landed, a new build is out: a freshness re-verify, or a
-#            resolve-mode verify of a branch that conflicts with main
+#         2  not landed, a cloud run is out: a freshness re-verify, a
+#            resolve-mode verify of a branch that conflicts with main, or the
+#            landing gate on a head this script synced (§GATE below)
 #         1  a model has to look; the last line of output says why
 # Env:    PAPERCLIP_PROJECT, PAPERCLIP_GH_USER (required), XDG_CACHE_HOME,
 #         LAND_RELAUNCH / LAND_FRESHNESS / LAND_CV / LAND_STATUS / LAND_GH /
-#         LAND_GATE / LAND_BODY / LAND_BODY_CHECK / LAND_LOCAL (test seams; LAND_GATE stands in
-#         for the explicit gate only, never for the pre-push hook).
+#         LAND_BODY / LAND_BODY_CHECK / LAND_LOCAL (test seams).
 set -uo pipefail
 
 task="${1:?task id}"; verify="${2:?verify task id}"; title="${3:?task title}"
@@ -52,10 +52,6 @@ branch="$(key_branch "$task")"
 say() { echo "land $task: $*"; }
 model() { say "$*"; exit 1; }
 
-gate() {
-  if [ -n "${LAND_GATE:-}" ]; then "$LAND_GATE" "$1"; return; fi
-  ( cd "$PROJECT" && "$HERE/verify-sem.sh" pixi run -e dev verify --head "$1" )
-}
 body() {
   if [ -n "${LAND_BODY:-}" ]; then "$LAND_BODY" "$task"; return; fi
   if [ "$branch" != "task/$task" ]; then
@@ -80,7 +76,24 @@ if [ -f "$S/$task.cloud.verdict" ]; then
   [ "$(sed -n 's/^result: *//p' <<< "$verdict" | head -1)" = "PASS" ] || model "the cloud verdict is not PASS"
 else
   verdict=""
+  [ ! -e "$S/$task.cloud.gate" ] || model "a gate-only run left no verdict"
   why="$("$LOCAL" "$task" 2>&1)" || model "local build: ${why##*$'\n'}"
+fi
+
+# GATE. The project's landing gate (scripts/verify.sh, no cargo) runs on a cloud VM,
+# never here. A full cloud verify already ran it, so its verdict is the answer for the
+# head it built. A head nothing has gated (one synced onto main below, or a local
+# build's) is sent out for a gate-only run, and this script runs again on its result.
+# `.cloud.built-verdict` and `.cloud.built-note` carry what the build established across
+# that run; `gated` is the gate's own PASS on exactly this head.
+covers_gate() { grep -qE '^cmd: .*scripts/verify\.sh( .*)? = 0$' <<< "$1"; }
+gated=""
+if [ -e "$S/$task.cloud.gate" ]; then
+  covers_gate "$verdict" || model "the gate-only verdict does not record scripts/verify.sh green"
+  [ "$(cat "$S/$task.cloud.launched-head" 2>/dev/null)" = "$(git rev-parse HEAD)" ] \
+    || model "the worktree moved since its landing gate ran"
+  gated=1
+  verdict="$(cat "$S/$task.cloud.built-verdict" 2>/dev/null)"
 fi
 
 "$GH" auth switch --user "${PAPERCLIP_GH_USER:?set PAPERCLIP_GH_USER}" >/dev/null 2>&1 || true
@@ -131,7 +144,7 @@ resolve() {
 # §Landing's sync. A branch already on origin is never rebased: the push below
 # is not forced, and a rewritten tip would be rejected.
 git fetch -q origin main || model "cannot fetch origin/main"
-note=""
+note="$(cat "$S/$task.cloud.built-note" 2>/dev/null)"
 # The schema-regen gate reads `[skip-schema-regen]` from the PR text or the head
 # commit message, and before the push there is no PR. A sync merge becomes the
 # head, so it must carry the token itself or a proved-empty regen can never pass
@@ -144,17 +157,12 @@ elif [ -z "$verdict" ] && [ "$(cat "$S/$task.schemas" 2>/dev/null)" = proved-emp
 fi
 old="$(cat "$S/$task.base")"
 main="$(git rev-parse origin/main)"
-# The cloud verify runs the project's landing gate (scripts/verify.sh) on the VM as
-# one of its commands, so a PASS verdict that records it at exit 0 already holds the
-# gate's answer. Re-running it here bought nothing and cost the most: every landing
-# queued for the machine's verify slots behind Workers' and the Planner's
-# self-checks, and a main-repair everything else waited on sat behind them. The
-# gate runs locally only when the verdict does not cover it (a local build, or a
-# verdict without the command), or when main advanced past the freshness cap, which
-# lands an advance nobody built.
-cloud_gate=""
-grep -qE '^cmd: .*scripts/verify\.sh( .*)? = 0$' <<< "$verdict" && cloud_gate=1
-if [ "$old" != "$main" ]; then
+cloud_gate="$gated"
+covers_gate "$verdict" && cloud_gate=1
+# A gated head lands as it is, even when main moved while the gate ran: an advance that
+# reaches the branch was sent back by the freshness check above, and syncing again for
+# one that does not would need another gate run, which main would overtake in turn.
+if [ -z "$gated" ] && [ "$old" != "$main" ]; then
   { ! git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1 && git rebase -q origin/main 2>/dev/null; } \
     || { git rebase --abort >/dev/null 2>&1
          git merge -q --no-edit -m "Merge origin/main into $branch" ${skip_schema:+-m "$skip_schema"} origin/main >/dev/null 2>&1 \
@@ -174,39 +182,27 @@ if [ "$old" != "$main" ]; then
   # Rust symbols. It cannot see a data record authoring a variant main just
   # deleted, a stale allowlist line, or a guard main's advance tightened. Each of
   # those landed on a cloud-gate push and broke main for every branch after it.
-  # The gate needs no cargo, so it runs on every synced head.
+  # So the gate runs on every synced head.
   cloud_gate=""
 fi
 
-# The landing gate runs once. The project's pre-push hook is the same
-# `verify --head <sha>`, so where it is installed and this head is new to origin
-# the push is the gate; running both doubled the slowest step of a landing.
-# Otherwise (no hook, or a head origin already has, where the hook sees nothing
-# to push and checks nothing) the gate runs explicitly first.
-#
-# A gate that does run here draws on its own slot pool. The shared pool exists to
-# bound machine load, and Workers' and the Planner's self-checks fill it; a landing
-# is the step a merge waits on, so it queues only behind other landings. Both the
-# explicit gate and the push that runs the hook go through verify-sem.sh, which holds
-# the slot for the whole command, so the project's own script does not queue again.
 head="$(git rev-parse HEAD)"
-hook="$(git rev-parse --git-path hooks/pre-push)"
-export VERIFY_SEM_DIR="${LAND_SEM_DIR:-/tmp/verify-sem-$(id -u)-land}" VERIFY_SEM_SLOTS="${LAND_SEM_SLOTS:-1}"
-if [ -n "$cloud_gate" ]; then
-  git push --no-verify -q -u origin "$branch" > "$S/$task.land-gate.log" 2>&1 \
-    || model "push of $branch was rejected (output in $task.land-gate.log)"
-  note="${note:+$note; }landing gate: scripts/verify.sh green in the cloud verify"
-elif [ -x "$hook" ] && grep -q 'run -e dev verify' "$hook" \
-   && [ "$(git ls-remote origin "refs/heads/$branch" | cut -f1)" != "$head" ]; then
-  "$HERE/verify-sem.sh" git push -u origin "$branch" > "$S/$task.land-gate.log" 2>&1 \
-    || { grep -q 'pre-push: verification failed' "$S/$task.land-gate.log" \
-           && model "LANDING GATE FAILED: the pre-push verify is red on $branch (output in $task.land-gate.log)"
-         model "push of $branch was rejected (output in $task.land-gate.log)"; }
-else
-  gate "$head" > "$S/$task.land-gate.log" 2>&1 \
-    || model "LANDING GATE FAILED: scripts/verify.sh is red on $branch (output in $task.land-gate.log)"
-  git push -q -u origin "$branch" 2>/dev/null || model "push of $branch was rejected"
+if [ -z "$cloud_gate" ]; then
+  printf '%s\n' "$verdict" > "$S/$task.cloud.built-verdict"
+  printf '%s' "$note" > "$S/$task.cloud.built-note"
+  # No sentinel from here on, whatever happens: the recorded PASS is not about this
+  # head, and the woken Architect starts a full verify from "absent + no build".
+  rm -f "$S/$task.exit"
+  repair=""; [ ! -e "$S/$task.cloud.main-repair" ] || repair=1
+  out="$(ARCHITECT_CLOUD_LANE=1 CLOUD_VERIFY_MAIN_REPAIR="$repair" CLOUD_VERIFY_GATE_ONLY=1 \
+         "$CV" offload "$task" "$branch" "$verify" 2>&1)" \
+    || { rm -f "$S/$task".cloud.{built-verdict,built-note,verdict}
+         model "the cloud lane refused the landing gate: ${out##*$'\n'}"; }
+  say "landing gate for ${head:0:9} sent to the cloud lane"; exit 2
 fi
+git push --no-verify -q -u origin "$branch" > "$S/$task.land-gate.log" 2>&1 \
+  || model "push of $branch was rejected (output in $task.land-gate.log)"
+note="${note:+$note; }landing gate: scripts/verify.sh green in the cloud"
 "$STATUS" cargo "$head" "${note:-cargo clippy + test --lib green, landing gate green}" >/dev/null 2>&1 \
   || say "WARNING: pipeline/verify not posted on $head; the PR cannot merge until it is"
 
