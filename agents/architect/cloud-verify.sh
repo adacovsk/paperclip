@@ -93,6 +93,8 @@
 #   93  internal only, never a sentinel: the session stopped on a usage limit.
 #       Nothing was judged; the watcher holds until the reset and offloads again.
 #
+# `gate` has its own exit codes: see COMMIT GATE below.
+#
 # Every launch passes launch-gate.sh first, and waits there while the weekly
 # limit is reached or main is red.
 set -uo pipefail
@@ -114,6 +116,7 @@ STATE_DIR="${CLOUD_VERIFY_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/paperclip-verify}
 DEADLINE="${CLOUD_VERIFY_DEADLINE:-10800}"
 CLOUD_SESSION="${CLOUD_SESSION:-$(dirname "$0")/cloud-session.sh}"
 GATE="${CLOUD_VERIFY_GATE:-$(dirname "$0")/launch-gate.sh}"
+READS_CARGO="$(cd "$(dirname "$0")" && pwd)/reads-cargo.sh"
 # What the cloud sessions run on; this is the only place that picks it. Named, not
 # left to the launching user's default, so a change to that default does not
 # silently change what every VM runs. The launching `claude` has to be recent
@@ -169,6 +172,7 @@ gate_check() { CLOUD_PACE_MODEL="$(model_for "$1")" "$GATE" check "$1" 2>/dev/nu
 verify_prompt() {
   local task="$1" head="$2" ref="$3" cap="$4" repair="${5:-0}" resolve="${6:-0}" wide="${7:-0}" prior="${8:-}"
   local repair_text="" sync_text rebased_line="" prior_text=""
+  if is_commit_gate "$task"; then commit_gate_prompt "$task" "$head" "$ref"; return; fi
   if [ -f "$STATE_DIR/$task.cloud.gate" ]; then gate_prompt "$task" "$head" "$ref"; return; fi
   if [ "$wide" = "1" ]; then
     repair_text="
@@ -234,6 +238,9 @@ on the other side, for this reason: ${prior}
 Produce work that does not trip it again. If the reason is the guard suite,
 run steps 1b and 4 exactly as written and treat any non-zero exit as unfinished.
 "
+  fi
+  if [ -f "$STATE_DIR/$task.cloud.nocargo" ]; then
+    no_cargo_prompt "$task" "$head" "$ref" "$cap" "$sync_text" "$rebased_line" "$prior_text"; return
   fi
   cat <<PROMPT
 Verify commit ${head} of task ${task}, fixing what you can within the task's scope.
@@ -408,6 +415,116 @@ cmd: PYTHONPATH=scripts bash scripts/verify.sh = <exit status>
 PROMPT
 }
 
+# CHECKS ONLY. A task whose diff holds nothing cargo reads (reads-cargo.sh) gets the
+# project's checks and no compile: minutes instead of most of an hour. Unlike a gate-only
+# run this is the task's whole verify, so the session fixes what it can in the task's files.
+no_cargo_prompt() {
+  local task="$1" head="$2" ref="$3" cap="$4" sync_text="$5" rebased_line="$6" prior_text="$7"
+  cat <<PROMPT
+Check commit ${head} of task ${task}, fixing what you can within the task's scope.
+This change holds nothing cargo compiles or its tests read, so DO NOT RUN cargo AT ALL,
+and change no .rs file, Cargo manifest, schema or game data file.
+${prior_text}
+WHATEVER HAPPENS BELOW, END with step 5. A result that exists only in your transcript
+was never delivered.
+
+HARD LIMITS. The only ref you may push is ${ref}. Never push any other branch,
+never open, comment on or merge a pull request, never change repository
+settings. Your commits are inspected before anything uses them, and work that
+breaks these rules is discarded.
+
+${sync_text}
+
+2. Run the project's checks. First the setup hook, then the checks:
+     bash .claude/hooks/session-start.sh
+     PYTHONPATH=scripts bash scripts/verify.sh
+   Run the second in the background with timeout: 7200000 and wait for its completion
+   notification; do not poll its log. Record both exit statuses. If it is stopped before
+   it finishes, go to step 4 with result: INCONCLUSIVE.
+
+3. Fix what it flags, in the task's files only, at most ${cap} rounds of fix -> commit ->
+   run verify.sh again. Fix causes, not symptoms: deleting a test or a file, or weakening
+   a check or an assertion, gets all of your work rejected. Commit each round as
+   'fix: <what>' with a 'Stage: architect' line. Anything you may not fix, or still red
+   after ${cap} rounds -> result: FAIL. No commit may follow the last verify.sh run.
+
+4. Write the verdict text to a file outside the repository:
+
+CLOUD-VERIFY-V2
+task: ${task}
+launched: ${head}
+base: <\$BASE>${rebased_line}
+result: PASS | FAIL | SUPERSEDED | INCONCLUSIVE
+superseded-by: <sha>                  (SUPERSEDED only)
+fixes: <rounds used in step 3>
+schemas: not-relevant
+guards: <exit status of the last verify.sh run>
+cmd: <command> = <exit status>        (one line per command you ran, in order)
+--- errors ---
+<empty on PASS; otherwise the full output of each failed stage>
+
+   result is PASS only if the last verify.sh run exited 0.
+
+5. Publish your commits plus the verdict, to ${ref} and nowhere else:
+     git commit --allow-empty -F <file>
+     git push origin HEAD:${ref}
+   If the push fails, print the error. Then stop.
+PROMPT
+}
+
+# The prompt of a commit gate (see COMMIT GATE below). `verify` is the landing gate on
+# this one commit, so it is gate_prompt. `guards` runs only the guards the diff reaches,
+# and runs them on the base too when one fails: the caller is stopped only by a failure
+# the base does not have.
+commit_gate_prompt() {
+  local task="$1" head="$2" ref="$3" kind keep base keep_text="If the guards changed tracked files, leave them uncommitted."
+  { read -r _; read -r kind; read -r base; read -r keep; } < "$STATE_DIR/$task.gate-commit"
+  [ "$kind" = guards ] || { gate_prompt "$task" "$head" "$ref"; return; }
+  [ -z "$keep" ] || keep_text="If the guards on ${head} changed the tracked file ${keep} and no other,
+   commit that one file alone: git commit -m 'chore: lower the baseline' -- ${keep}
+   Leave any other change uncommitted."
+  cat <<PROMPT
+Run the project's guards on commit ${head}. Do not run cargo, do not edit any file, do not
+fix anything, and make no commit but those steps 2 and 4 name.
+
+HARD LIMITS. The only ref you may push is ${ref}. Never push any other branch,
+never open, comment on or merge a pull request, never change repository settings.
+
+1. git fetch origin ${head} main && git checkout --detach ${head}
+   Do NOT rebase or merge. BASE=${base}
+2. bash .claude/hooks/session-start.sh
+   git diff --name-only \$BASE ${head} > /tmp/gate-changed
+   PYTHONPATH=scripts python3 scripts/run_guards.py --base-sha \$BASE --changed-files /tmp/gate-changed > /tmp/gate-head.log 2>&1
+   Record its exit status, then list what failed:
+     sed -n 's/^::error::\(.*\) failed (exit .*/\1/p' /tmp/gate-head.log | sort -u
+   ${keep_text}
+   Only if that list is not empty, run the same guards on the base, from a second worktree:
+     git worktree add --detach /tmp/gate-base \$BASE && cd /tmp/gate-base
+     PYTHONPATH=/tmp/gate-base/scripts python3 scripts/run_guards.py --base-sha \$BASE --changed-files /tmp/gate-changed > /tmp/gate-base.log 2>&1
+   and list what failed there with the same sed on /tmp/gate-base.log. Go back to the
+   first checkout afterwards.
+3. Write the verdict text to a file outside the repository:
+
+CLOUD-VERIFY-V2
+task: ${task}
+launched: ${head}
+base: ${base}
+result: PASS | FAIL | INCONCLUSIVE
+guards: <exit status of run_guards.py on ${head}>
+failed: <guard>                       (one line per guard the first list names)
+failed-on-base: <guard>               (one line per guard the second list names)
+--- errors ---
+<the output of each guard that failed on ${head}; empty when none did>
+
+   result is PASS if run_guards.py exited 0 on ${head}, FAIL if it named a failed guard,
+   and INCONCLUSIVE if it did not run to its end.
+4. Publish, whatever the result:
+     git commit --allow-empty -F <file>
+     git push origin HEAD:${ref}
+   If the push fails, print the error. Then stop.
+PROMPT
+}
+
 # Whether a verdict records the project's landing gate at exit 0.
 # The last run counts: the guards run first and again after any fix.
 gate_green() { grep -E '^cmd: .*scripts/verify\.sh( .*)? = [0-9]+$' <<< "$1" | tail -1 | grep -E ' = 0$' >/dev/null; }
@@ -419,11 +536,11 @@ cmd_launch() {
   command -v claude >/dev/null || die "claude not on PATH"
   command -v script >/dev/null || die "script(1) not on PATH — no way to allocate a pty"
   # The VM clones the GitHub remote; it never sees the local worktree.
-  git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1 \
+  is_commit_gate "$task" || git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1 \
     || die "branch $branch is not on origin — push it before offloading" 98
 
   local head ref out sid
-  head="$(git rev-parse HEAD)" || die "cannot read HEAD" 98
+  head="$(launch_head "$task")" || die "cannot read HEAD" 98
   ref="$(ref_for "$task" "$head")"
 
   # `--model` and `--effort` must precede `--cloud`: `--cloud` takes an optional
@@ -448,6 +565,13 @@ cmd_launch() {
 }
 
 field() { printf '%s\n' "$1" | sed -n "s/^$2: *//p" | head -1; }
+
+# A commit gate judges a commit, named in its own record; every other launch is of the
+# worktree it runs in.
+is_commit_gate() { [ -f "$STATE_DIR/$1.gate-commit" ]; }
+launch_head() {
+  if is_commit_gate "$1"; then head -1 "$STATE_DIR/$1.gate-commit"; else git rev-parse HEAD; fi
+}
 
 # Hold launches LAUNCH_SPACING seconds apart across every watcher on this box.
 # The lock is released before the launch itself, so a slow launch never blocks
@@ -475,7 +599,7 @@ field() { printf '%s\n' "$1" | sed -n "s/^$2: *//p" | head -1; }
 space_launch() {
   local task="$1" stamp="$STATE_DIR/.last-launch" queue="$STATE_DIR/.launch-queue" last now wait t ticket="" class=1
   if [ -s "$STATE_DIR/$task.freshness" ] || [ -f "$STATE_DIR/$task.cloud.main-repair" ] \
-     || [ -f "$STATE_DIR/$task.cloud.gate" ]; then class=0; fi
+     || [ -f "$STATE_DIR/$task.cloud.gate" ] || is_commit_gate "$task"; then class=0; fi
   # Locked under a hidden name, then moved into view: a ticket is never visible
   # unlocked while its owner lives. No ticket means no order, not no launch.
   if mkdir -p "$queue" 2>/dev/null; then
@@ -603,8 +727,11 @@ cmd_poll() {
       "$GATE" limited "$reset"
       die "session $(cat "$STATE_DIR/$task.cloud.session" 2>/dev/null) stopped on a usage limit" 93
     fi
-    [ $((now - launched)) -lt "$DEADLINE" ] && exit 75
-    die "no verdict after ${DEADLINE}s — session never published; relaunch" 99
+    # A commit gate compiles nothing, and a merge waits on it: no slow tail to allow for.
+    local deadline="$DEADLINE"
+    ! is_commit_gate "$task" || deadline="${CLOUD_GATE_DEADLINE:-3600}"
+    [ $((now - launched)) -lt "$deadline" ] && exit 75
+    die "no verdict after ${deadline}s — session never published; relaunch" 99
   fi
 
   git fetch -q origin "+$ref:$ref" 2>/dev/null || die "cannot fetch $ref" 99
@@ -662,7 +789,8 @@ cmd_watch() {
   echo $$ > "$STATE_DIR/$task.pid"
 
   QUEUED_AT="$(date +%s%N)"
-  if ! await_gate "$task"; then reoffload "$task" "$branch"; return 0; fi
+  # A commit gate has no branch to put on a newer main: it waits, and launches what it was given.
+  if ! await_gate "$task" && ! is_commit_gate "$task"; then reoffload "$task" "$branch"; return 0; fi
 
   # Subshells are load-bearing, not style: cmd_launch/cmd_poll reach terminal
   # states via `die`/`exit`, which would take this driver down with them and
@@ -741,7 +869,7 @@ await_verdict() {
       # not a start: the relaunch waits in the queue for one, however often.
       [ "$rc" -eq 91 ] || starts=$((starts + 1))
       if [ -z "$branch" ] || [ "$starts" -gt "$START_RETRIES" ] \
-         || [ "$(git rev-parse HEAD 2>/dev/null)" != "$(cat "$STATE_DIR/$task.cloud.launched-head" 2>/dev/null)" ]; then
+         || [ "$(launch_head "$task" 2>/dev/null)" != "$(cat "$STATE_DIR/$task.cloud.launched-head" 2>/dev/null)" ]; then
         rc=99; break
       fi
       sid="$(cat "$STATE_DIR/$task.cloud.session" 2>/dev/null)"
@@ -754,7 +882,12 @@ await_verdict() {
       # A resumed watcher does not know the branch; its 99 is relaunched, and
       # that launch is held at the gate.
       [ -n "$branch" ] || { rc=99; break; }
-      await_gate "$task"; reoffload "$task" "$branch"; return 0
+      await_gate "$task"
+      if is_commit_gate "$task"; then
+        ( cmd_launch "$task" "$branch" ) >> "$STATE_DIR/$task.cloud.log" 2>&1 || { rc=$?; break; }
+        continue
+      fi
+      reoffload "$task" "$branch"; return 0
     fi
     [ "$rc" -eq 75 ] || break
     n=$((n + 1))
@@ -768,6 +901,15 @@ await_verdict() {
 # `rejudge` can finish a verdict whose watcher died between the two.
 judge_verdict() {
   local task="$1" rc="$2" exit_file="$STATE_DIR/$1.exit"
+  if is_commit_gate "$task"; then
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then
+      ( judge_commit_gate "$task" ) >> "$STATE_DIR/$task.cloud.log" 2>&1; rc=$?
+    fi
+    printf '%s\n' "$rc" > "$exit_file"
+    rm -f "$STATE_DIR/$task.cloud.pending"
+    git push -q --no-verify origin --delete "$(candidate_ref "$task")" 2>/dev/null || true
+    wake; return 0
+  fi
   # The verdict is a claim; the commits are untrusted input. Nothing downstream —
   # the Architect's Landing or the Coordinator's sweep — sees a green sentinel
   # until this box has accepted them.
@@ -776,9 +918,9 @@ judge_verdict() {
   elif [ "$rc" -eq 94 ]; then
     ( accept_superseded "$task" ) >> "$STATE_DIR/$task.cloud.log" 2>&1 || rc=95
   fi
-  # Before the sentinel: landing deletes `<task>.base`. A gate-only run built
+  # Before the sentinel: landing deletes `<task>.base`. A run without cargo built
   # nothing, so it says nothing about whether main compiles.
-  [ "$rc" -ne 0 ] || [ -f "$STATE_DIR/$task.cloud.gate" ] || "$GATE" passed "$task" "$(cat "$STATE_DIR/$task.base" 2>/dev/null)" >> "$STATE_DIR/$task.cloud.log" 2>&1 || true
+  [ "$rc" -ne 0 ] || [ -f "$STATE_DIR/$task.cloud.gate" ] || [ -f "$STATE_DIR/$task.cloud.nocargo" ] || "$GATE" passed "$task" "$(cat "$STATE_DIR/$task.base" 2>/dev/null)" >> "$STATE_DIR/$task.cloud.log" 2>&1 || true
   printf '%s\n' "$rc" > "$exit_file"
   rm -f "$STATE_DIR/$task.cloud.pending"
   wake
@@ -1054,6 +1196,13 @@ accept_cloud_work() {
   if [ "$work" != "$lease" ] && ! gate_green "$body"; then
     reject "the verdict does not record scripts/verify.sh green on the cloud commits"
   fi
+  # No cargo ran, so nothing may land from this run that cargo would have to judge.
+  if [ -f "$STATE_DIR/$TASK.cloud.nocargo" ]; then
+    gate_green "$body" || [ "$(field "$body" result)" != PASS ] \
+      || reject "the verdict does not record scripts/verify.sh green"
+    git diff --quiet "$from" "$work" || ! "$READS_CARGO" "$from" "$work" \
+      || reject "a run without cargo carries a change cargo reads"
+  fi
 
   if [ "$resolve" = 1 ]; then
     git reset -q --keep "$work" || reject "moving the worktree to the resolved work failed"
@@ -1266,6 +1415,16 @@ cmd_offload() {
   # Recorded as a file, not passed as env: the watcher runs in a transient scope
   # that does not inherit the caller's environment.
   local mode var mark
+  # `<task>.no-cargo` marks a task filed `data-only` (dispatch.py). It is not one of the
+  # `.cloud.` files a launch or a landing clears, so every later run of the task asks the
+  # same question: a retry, a freshness re-check or a resolve of a change with nothing cargo
+  # reads runs the checks alone, where each of them used to start a whole build.
+  if [ -e "$STATE_DIR/$task.no-cargo" ] && [ "${CLOUD_VERIFY_MAIN_REPAIR:-}" != 1 ] && ! is_group "$task" \
+     && ! "$READS_CARGO" "$(cat "$STATE_DIR/$task.base")" HEAD; then
+    : > "$STATE_DIR/$task.cloud.nocargo"
+  else
+    rm -f "$STATE_DIR/$task.cloud.nocargo"
+  fi
   for mode in main-repair:CLOUD_VERIFY_MAIN_REPAIR resolve:CLOUD_VERIFY_RESOLVE wide:CLOUD_VERIFY_WIDE gate:CLOUD_VERIFY_GATE_ONLY; do
     var="${mode#*:}"; mark="${mode%%:*}"
     if [ "${!var:-}" = "1" ]; then
@@ -1280,6 +1439,124 @@ cmd_offload() {
   why="$(gate_check "$task")"; [ $? -ne 3 ] || held=", held: $why"
   detach "$task" watch "$task" "$branch" "$verify_task"
   echo "offloaded $task$held"
+}
+
+# COMMIT GATE. Checks a single commit in the cloud for a script that is about to merge it
+# and has no task verify to read: op-merge.sh before a main-repair merges, and the
+# Planner's publish-roadmap.sh. Both used to run the project's checks on this machine.
+#
+# It never waits. The first call sends the commit out, a later one reads the answer, and
+# the Dispatcher is woken in between (sentinel-callback.sh). Anything that is not a green
+# verdict for exactly this commit is a non-zero exit, so a run that failed, was refused
+# or never reported leaves the commit unmerged.
+#
+# Usage:  gate <gate-name> <sha> [verify|guards] [<file a guard may rewrite>]
+#         from any checkout that holds the commit; the commit need not be on origin
+# Exit:   0  green. The last line is the commit to merge: <sha>, or a child of it that
+#            changes only the file named
+#         1  red: stdout is what failed
+#         3  out, or just sent: ask again
+#         4  not checked and not going to be by itself: the lane is off, the commit cannot
+#            be published, or GATE_TRIES runs of it gave no result
+# State:  <gate-name>.gate-commit (sha, kind, base, file), .gate-tries, .gate-result, and
+#         the usual .pid, .exit and .cloud.* of a cloud run.
+candidate_ref() { printf 'refs/heads/cloud-verify/%s/candidate' "$1"; }
+
+cmd_gate() {
+  local key="${1:?gate name}" sha="${2:?sha}" kind="${3:-verify}" keep="${4:-}" k tries base
+  [[ "$key" =~ ^gate-[A-Za-z0-9-]+$ ]] || { echo "a gate's name starts with gate-: $key"; exit 4; }
+  [[ "$kind" =~ ^(verify|guards)$ ]] || { echo "unknown gate $kind"; exit 4; }
+  [ "${ARCHITECT_CLOUD_LANE:-}" = 1 ] || { echo "cloud lane off (ARCHITECT_CLOUD_LANE unset)"; exit 4; }
+  sha="$(git rev-parse -q --verify "$sha^{commit}")" || { echo "no such commit: $2"; exit 4; }
+  mkdir -p "$STATE_DIR"; k="$STATE_DIR/$key"
+  exec 7>"$STATE_DIR/.$key.lock"; flock 7 2>/dev/null || true
+  if [ "$(sed -n 1,2p "$k.gate-commit" 2>/dev/null)" = "$sha"$'\n'"$kind" ]; then
+    case "$(cat "$k.exit" 2>/dev/null)" in
+      0) cat "$k.gate-result"; exit 0 ;;
+      1) cat "$k.gate-result"; exit 1 ;;
+      '') if watcher_alive "$key" || [ "$(( $(date +%s) - $(stat -c %Y "$k.gate-commit") ))" -lt 60 ]; then
+            echo "the checks of ${sha:0:9} are out"; exit 3
+          fi
+          # Its watcher died. A launch on record may still answer; without one, send it again.
+          if [ -f "$k.cloud.launched" ] && [ ! -f "$k.cloud.delivered" ]; then
+            touch "$k.gate-commit"; detach "$key" rewatch "$key" 7>&-
+            echo "the checks of ${sha:0:9} are out (watching them again)"; exit 3
+          fi ;;
+    esac
+    tries="$(cat "$k.gate-tries" 2>/dev/null || echo 1)"
+    [ "$tries" -lt "${GATE_TRIES:-3}" ] \
+      || { echo "$tries cloud runs of ${sha:0:9} gave no result (the last ended $(cat "$k.exit" 2>/dev/null || echo unreported); $k.cloud.log)"; exit 4; }
+    tries=$((tries + 1))
+  else
+    # Another commit's run is of no use to anyone now.
+    watcher_alive "$key" && kill "$(cat "$k.pid")" 2>/dev/null
+    drop_gate "$key"
+    tries=1
+  fi
+  git fetch -q origin main 2>/dev/null
+  base="$(git merge-base "$sha" origin/main 2>/dev/null)" || { echo "no merge base with origin/main"; exit 4; }
+  git push -q --no-verify origin "+$sha:$(candidate_ref "$key")" 2>/dev/null \
+    || { echo "cannot publish ${sha:0:9} for the cloud to read"; exit 4; }
+  rm -f "$k.exit" "$k.pid" "$k.gate-result" "$k".cloud.*
+  printf '%s\n' "$sha" "$kind" "$base" "$keep" > "$k.gate-commit"
+  echo "$tries" > "$k.gate-tries"
+  detach "$key" watch "$key" - "$key" 7>&-
+  echo "the checks of ${sha:0:9} were sent to the cloud"; exit 3
+}
+
+# Forget a gate: its session, its published commit and its files.
+drop_gate() {
+  local key="$1" k="$STATE_DIR/$1" sid
+  [ -f "$k.gate-commit" ] || return 0
+  sid="$(cat "$k.cloud.session" 2>/dev/null)"
+  [ -z "$sid" ] || "$CLOUD_SESSION" DELETE "$sid" >/dev/null 2>&1 || true
+  git push -q --no-verify origin --delete "$(candidate_ref "$key")" 2>/dev/null || true
+  git for-each-ref --format='%(refname)' "refs/heads/cloud-verify/$key/" | xargs -r -n1 git update-ref -d
+  rm -f "$k".gate-commit "$k".gate-tries "$k".gate-result "$k".exit "$k".pid "$k".cloud.*
+}
+
+cmd_gate_drop() {
+  local key="${1:?gate name}"
+  [[ "$key" =~ ^gate-[A-Za-z0-9-]+$ ]] || exit 2
+  watcher_alive "$key" && kill "$(cat "$STATE_DIR/$key.pid")" 2>/dev/null
+  drop_gate "$key"
+}
+
+# Read a commit gate's verdict: 0 green, 1 red, 95 a verdict that proves neither.
+judge_commit_gate() {
+  local key="$1" k="$STATE_DIR/$1" sha kind base keep ref work body failed new
+  { read -r sha; read -r kind; read -r base; read -r keep; } < "$k.gate-commit"
+  no() { echo "NOT JUDGED: $1"; exit 95; }
+  ref="$(cat "$k.cloud.ref")"; body="$(cat "$k.cloud.verdict")"
+  [ "$(cat "$k.cloud.launched-head")" = "$sha" ] && [ "$(field "$body" launched)" = "$sha" ] || no "the verdict is of another commit"
+  work="$(git rev-parse --verify -q "$ref^")" || no "verdict commit has no parent"
+  git diff --quiet "$work" "$ref" || no "verdict commit carries file changes"
+  if [ "$work" != "$sha" ]; then
+    [ -n "$keep" ] && [ "$(git rev-parse "$work^@")" = "$sha" ] && [ "$(git diff --name-only "$sha" "$work")" = "$keep" ] \
+      || no "the run published commits"
+  fi
+  if [ "$kind" = guards ]; then
+    [[ "$(field "$body" guards)" =~ ^[0-9]+$ ]] || no "no exit status for the guards"
+    failed="$(sed -n 's/^failed: *//p' <<< "$body" | sort -u)"
+    if [ "$(field "$body" guards)" = 0 ]; then
+      [ -z "$failed" ] && [ "$(field "$body" result)" = PASS ] || no "a green run that names failures"
+      new=""
+    else
+      [ -n "$failed" ] || no "the guards failed and none is named"
+      new="$(comm -23 <(printf '%s\n' "$failed") <(sed -n 's/^failed-on-base: *//p' <<< "$body" | sort -u))"
+    fi
+  elif [ "$(field "$body" result)" = PASS ]; then
+    gate_green "$body" || no "the verdict does not record scripts/verify.sh green"
+    new=""
+  else
+    new="scripts/verify.sh"
+  fi
+  if [ -n "$new" ]; then
+    { sed -n '/^--- errors ---$/,$p' <<< "$body" | sed 1d | tail -60; echo "failed: $(tr '\n' ' ' <<< "$new")"; } > "$k.gate-result"
+    exit 1
+  fi
+  { [ -z "${failed:-}" ] || echo "main already fails $(tr '\n' ' ' <<< "$failed")"; echo "$work"; } > "$k.gate-result"
+  exit 0
 }
 
 # Start a watcher that outlives whoever started it. `setsid` alone is not enough:
@@ -1407,5 +1684,7 @@ case "${1:-}" in
   rewatch) shift; cmd_rewatch "$@" ;;
   rejudge) shift; cmd_rejudge "$@" ;;
   settle)  shift; cmd_settle "$@" ;;
-  *) printf 'usage: %s offload <task-id> <branch> [verify-task-id] | launch <task-id> <branch> | poll <task-id> | watch <task-id> <branch> | resume <task-id> [verify-task-id] | settle <task-id>\n' "${0##*/}" >&2; exit 2 ;;
+  gate)    shift; cmd_gate "$@" ;;
+  gate-drop) shift; cmd_gate_drop "$@" ;;
+  *) printf 'usage: %s offload <task-id> <branch> [verify-task-id] | launch <task-id> <branch> | poll <task-id> | watch <task-id> <branch> | resume <task-id> [verify-task-id] | settle <task-id> | gate <gate-name> <sha> [verify|guards] [<file>] | gate-drop <gate-name>\n' "${0##*/}" >&2; exit 2 ;;
 esac

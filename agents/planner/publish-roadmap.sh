@@ -12,10 +12,18 @@
 #   - Any fault already on main. A stale generated picture failed the asset build,
 #     and with it every roadmap publish, though the roadmap cannot affect a picture.
 #
-# So the check here is what a roadmap diff can break: every project guard its paths
+# So the check is what a roadmap diff can break: every project guard its paths
 # reach. The asset build reads none of these files, and the one guard test that reads
-# the roadmap runs a guard that also runs here. A guard that fails is compared with
+# the roadmap runs a guard that is among them. A guard that fails is compared with
 # main: only one that main itself passes stops this.
+#
+# WHERE THE CHECK RUNS. In the cloud (`cloud-verify.sh gate`): forty guards are about three
+# minutes of four cores, and they ran on the operator's machine for every publish, tens of
+# times a day. So a publish takes two runs. The first merges main in, sends that commit
+# out and exits 3; the next one, which the Dispatcher starts when the answer is in,
+# publishes exactly the commit that was checked. Commits made meanwhile go with the next
+# publish, so the Planner's pace does not multiply the cloud runs. With the lane off
+# (ARCHITECT_CLOUD_LANE=0) the guards run here and one run does it all.
 #
 # WHO RUNS IT. The Planner at step 7, and the Dispatcher on its sweep for commits a
 # dead fire left behind. Everything happens in a throwaway worktree at the branch's
@@ -24,9 +32,11 @@
 # Usage:  publish-roadmap.sh [--dry-run]     --dry-run stops after the checks
 # Exit:   0  merged, or nothing to publish
 #         1  refused: the last line says what the Planner has to fix
-#         3  could not tell (network, GitHub, another publish running): try again
-# Env:    PAPERCLIP_PROJECT (required), PAPERCLIP_GH_USER;
-#         PUBLISH_ROADMAP_GH / _GUARDS / _STATUS / _PAUSE are test seams.
+#         3  not yet: its checks are out in the cloud, or it could not tell (network,
+#            GitHub, another publish running). Nothing to fix; it is run again
+# Env:    PAPERCLIP_PROJECT (required), PAPERCLIP_GH_USER, ARCHITECT_CLOUD_LANE (default 1);
+#         PUBLISH_ROADMAP_GH / _GUARDS / _STATUS / _PAUSE / _CV are test seams.
+# State:  gate-roadmap.source (the branch head a check is for) beside the gate's own files.
 set -uo pipefail
 
 BRANCH=planner/roadmap
@@ -38,6 +48,9 @@ WT="$PROJECT-planner"
 GH="${PUBLISH_ROADMAP_GH:-gh}"
 STATUS="${PUBLISH_ROADMAP_STATUS:-$HERE/../architect/post-verify-status.sh}"
 LOCKS="${XDG_CACHE_HOME:-$HOME/.cache}/paperclip-verify"
+CV="${PUBLISH_ROADMAP_CV:-$HERE/../architect/cloud-verify.sh}"
+GATE=gate-roadmap
+export ARCHITECT_CLOUD_LANE="${ARCHITECT_CLOUD_LANE:-1}"
 dry=0; [ "${1:-}" = --dry-run ] && dry=1
 
 done_()  { echo "publish-roadmap: $*"; exit 0; }
@@ -59,6 +72,46 @@ trap 'git -C "$WT" worktree remove --force "$tmp/head" >/dev/null 2>&1
 git -C "$WT" worktree add -q --detach "$tmp/head" "$head" || retry "cannot create a worktree"
 t() { git -C "$tmp/head" "$@"; }
 
+# forget: drop the check on record, so the next run starts one of the branch as it is.
+forget() { (cd "$WT" && "$CV" gate-drop "$GATE") >/dev/null 2>&1; rm -f "$LOCKS/$GATE.source"; }
+# ask <sha>: the cloud's answer on that commit, into $tmp/gate; the exit is `gate`'s.
+ask() { (cd "$WT" && "$CV" gate "$GATE" "$1" guards scripts/roadmap_section_baseline.txt) > "$tmp/gate" 2>&1 9>&-; }
+# answer <sha>: act on it. Returns only when the commit may be published, its id in $sha.
+answer() {
+  ask "$1"
+  case $? in
+    0) sha="$(tail -1 "$tmp/gate")"; sed '$d' "$tmp/gate" | sed 's/^/publish-roadmap: /' ;;
+    1) # Kept on record: the same commits are refused again without another cloud run.
+       grep -v '^failed: ' "$tmp/gate" | tail -40
+       refuse "the roadmap edits fail $(sed -n 's/^failed: *//p' "$tmp/gate" | tail -1 | sed 's/ *$//')" ;;
+    3) retry "$(tail -1 "$tmp/gate"); the Dispatcher publishes when they pass" ;;
+    *) why="$(tail -1 "$tmp/gate")"; forget; retry "the checks could not run in the cloud: $why" ;;
+  esac
+}
+
+# A check that is out, or answered, comes first: what it checked is what is published.
+sha=""
+if [ "$ARCHITECT_CLOUD_LANE" = 1 ] && [ "$dry" = 0 ] && [ -s "$LOCKS/$GATE.source" ]; then
+  checked="$(head -1 "$LOCKS/$GATE.gate-commit" 2>/dev/null)"
+  base="$(sed -n 3p "$LOCKS/$GATE.gate-commit" 2>/dev/null)"
+  rc="$(cat "$LOCKS/$GATE.exit" 2>/dev/null)"
+  if ! git -C "$WT" cat-file -e "$checked^{commit}" 2>/dev/null \
+     || git -C "$WT" merge-base --is-ancestor "$checked" origin/main \
+     || { [ "$rc" = 1 ] && [ "$(cat "$LOCKS/$GATE.source")" != "$head" ]; } \
+     || { [ "$rc" = 1 ] && [ -n "$(find "$LOCKS/$GATE.exit" -mmin +360)" ]; } \
+     || [ -n "$(git -C "$WT" diff --name-only "$base" origin/main 2>/dev/null | grep -E "$PATHS")" ]; then
+    # Published already, refused and edited since (or six hours ago: main may have moved
+    # past it), or main's own roadmap moved under it.
+    forget
+  else
+    answer "$checked"
+    git -C "$WT" worktree remove --force "$tmp/head" >/dev/null 2>&1
+    git -C "$WT" worktree add -q --detach "$tmp/head" "$sha" || retry "cannot create a worktree"
+    main="$(t merge-base HEAD origin/main)"
+  fi
+fi
+
+if [ -z "$sha" ]; then
 if ! t merge -q --no-edit origin/main >/dev/null 2>&1; then
   files="$(t diff --name-only --diff-filter=U | tr '\n' ' ')"
   [ -n "$files" ] || retry "merging origin/main failed without a conflict"
@@ -82,7 +135,12 @@ guards() {
 }
 failed() { sed -n 's/^::error::\(.*\) failed (exit .*/\1/p' "$1" | sort -u; }
 
-if ! guards "$tmp/head" "$tmp/head.log"; then
+if [ "$ARCHITECT_CLOUD_LANE" = 1 ]; then
+  [ "$dry" = 0 ] || done_ "dry run: $(t rev-parse --short=9 HEAD) would be checked in the cloud, then merged ($(wc -l < "$tmp/changed" | tr -d ' ') files)"
+  echo "$head" > "$LOCKS/$GATE.source"
+  answer "$(t rev-parse HEAD)"
+  t checkout -q --detach "$sha" || retry "cannot check out ${sha:0:9}"
+elif ! guards "$tmp/head" "$tmp/head.log"; then
   failed "$tmp/head.log" > "$tmp/head.failed"
   [ -s "$tmp/head.failed" ] || { tail -20 "$tmp/head.log"; retry "the guards did not run"; }
   git -C "$WT" worktree add -q --detach "$tmp/main" "$main" || retry "cannot create a worktree"
@@ -101,6 +159,7 @@ elif [ -n "$dirty" ]; then
   refuse "the guards rewrote $(echo "$dirty" | tr '\n' ' ')"
 fi
 sha="$(t rev-parse HEAD)"
+fi
 [ "$dry" = 0 ] || done_ "dry run: ${sha:0:9} passes and would be merged ($(wc -l < "$tmp/changed" | tr -d ' ') files)"
 
 [ -n "${PAPERCLIP_GH_USER:-}" ] && { "$GH" auth switch --user "$PAPERCLIP_GH_USER" >/dev/null 2>&1 || true; }
@@ -133,5 +192,6 @@ for _ in 1 2 3 4 5; do
 done
 [ -n "${merged:-}" ] || retry "PR #$pr did not merge: $(head -1 "$tmp/merge")"
 git push -q --no-verify origin --delete "$BRANCH" >/dev/null 2>&1 || true
+[ "$ARCHITECT_CLOUD_LANE" != 1 ] || forget
 git -C "$WT" fetch -q origin main || true
 done_ "merged #$pr at ${sha:0:9}"

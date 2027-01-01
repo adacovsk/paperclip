@@ -44,7 +44,9 @@
 # it merges right away. Only the checks that need no cargo stand in front of it:
 # the PR merges cleanly, it changes something, it adds no lint or test
 # suppression (suppressions.sh) and deletes no file, and the project's landing
-# gate is green on the head. A draft gets its real body and is marked ready.
+# gate is green on the head. That gate runs in the cloud (`cloud-verify.sh gate`), so the
+# first call sends it out and exits 3, and a later one merges on its answer. No answer is
+# no merge. A draft gets its real body and is marked ready.
 # After the merge its build has nobody to report to, so it is reaped
 # (reap-verify.sh pr-merged), and merge-sweep.py closes the task. A break the
 # repair did not fix is found the way the first one was: the verifies that
@@ -60,9 +62,9 @@
 #         2  usage
 # Env:    PAPERCLIP_PROJECT (required), XDG_CACHE_HOME,
 #         ARCHITECT_CLOUD_LANE (default 1 here: the operator asked for a build;
-#         unset or 0 builds locally),
+#         0 builds and checks on this machine),
 #         OP_MERGE_GH / OP_MERGE_LAND / OP_MERGE_RELAUNCH / OP_MERGE_CENSUS /
-#         OP_MERGE_GROUPS / OP_MERGE_GATE / OP_MERGE_BODY / OP_MERGE_BODY_CHECK / OP_MERGE_REAP (test seams).
+#         OP_MERGE_GROUPS / OP_MERGE_CV / OP_MERGE_GATE / OP_MERGE_BODY / OP_MERGE_BODY_CHECK / OP_MERGE_REAP (test seams).
 set -uo pipefail
 
 [ "$#" -ge 1 ] || { echo "usage: ${0##*/} <pr>..." >&2; exit 2; }
@@ -73,6 +75,7 @@ RELAUNCH="${OP_MERGE_RELAUNCH:-$HERE/relaunch-verify.sh}"
 CENSUS="${OP_MERGE_CENSUS:-$HERE/verify-census.sh}"
 GROUPS_PY="${OP_MERGE_GROUPS:-$HERE/group_prs.py}"
 REAP="${OP_MERGE_REAP:-$HERE/reap-verify.sh}"
+CV="${OP_MERGE_CV:-$HERE/cloud-verify.sh}"
 PROJECT="${PAPERCLIP_PROJECT:?set PAPERCLIP_PROJECT}"
 S="${XDG_CACHE_HOME:-$HOME/.cache}/paperclip-verify"
 export ARCHITECT_CLOUD_LANE="${ARCHITECT_CLOUD_LANE:-1}"
@@ -98,10 +101,13 @@ verify_state() {
 
 pr_body() { "$GH" pr view "$1" --repo "$REPO" --json body --jq .body; }
 
-# The project's landing gate (no cargo), the same one land.sh runs.
-gate() {
+# The project's landing gate (no cargo) on a commit, the same one land.sh asks for:
+# 0 green, 1 red, 3 out in the cloud, 4 it cannot be checked. This machine runs it only
+# with the cloud lane off.
+gate() { # sha gate-name
   if [ -n "${OP_MERGE_GATE:-}" ]; then "$OP_MERGE_GATE" "$1"; return; fi
-  "$HERE/verify-sem.sh" pixi run -e dev verify --head "$1"
+  if [ "$ARCHITECT_CLOUD_LANE" = 1 ]; then "$CV" gate "$2" "$1" verify; return; fi
+  "$HERE/verify-sem.sh" pixi run -e dev verify --head "$1" || return 1
 }
 ready_body() {
   if [ -n "${OP_MERGE_BODY:-}" ]; then "$OP_MERGE_BODY" "$1"; return; fi
@@ -115,7 +121,7 @@ body_check() { # title body-file branch
 # The main-repair merge, before any build (see MAIN-REPAIRS above). Same exits as one().
 early_merge() { # pr task branch sha mergeable draft title
   local pr="$1" task="$2" branch="$3" sha="$4" mergeable="$5" draft="$6" title="$7"
-  local refused="$S/$task.early-merge-refused" base sup del B
+  local refused="$S/$task.early-merge-refused" log="$S/$task.early-merge-gate.log" base sup del B
   case "$mergeable" in
     MERGEABLE) ;;
     UNKNOWN) say "main-repair: GitHub has not computed mergeability yet"; return 3 ;;
@@ -134,8 +140,13 @@ early_merge() { # pr task branch sha mergeable draft title
   [ -z "$sup" ] || { refuse "it adds a lint or test suppression ($(head -1 <<< "$sup"))"; return 1; }
   del="$(git diff --diff-filter=D --name-only "$base" "$sha")"
   [ -z "$del" ] || { refuse "it deletes $(tr '\n' ' ' <<< "$del")"; return 1; }
-  gate "$sha" > "$S/$task.early-merge-gate.log" 2>&1 \
-    || { refuse "the landing gate is red on ${sha:0:9} (output in $task.early-merge-gate.log)"; return 1; }
+  gate "$sha" "gate-$task" > "$log" 2>&1
+  case $? in
+    0) ;;
+    1) refuse "the landing gate is red on ${sha:0:9} (output in $task.early-merge-gate.log)"; return 1 ;;
+    3) say "main-repair: the landing gate of ${sha:0:9} is out in the cloud"; return 3 ;;
+    *) say "main-repair NOT merged: the landing gate of ${sha:0:9} could not run ($(tail -1 "$log"))"; return 1 ;;
+  esac
   if [ "$draft" = true ]; then
     B="$S/$task.pr-body.md"
     ready_body "$task" > "$B" 2>/dev/null || { say "could not build the ready body for $task"; return 1; }
@@ -147,6 +158,7 @@ early_merge() { # pr task branch sha mergeable draft title
   "$GH" pr merge "$pr" --repo "$REPO" --merge --match-head-commit "$sha" >/dev/null \
     || { say "main-repair: the merge of ${sha:0:9} was refused"; return 1; }
   rm -f "$refused"
+  [ "$ARCHITECT_CLOUD_LANE" != 1 ] || "$CV" gate-drop "gate-$task" >/dev/null 2>&1 || true
   "$REAP" "$task" pr-merged >/dev/null 2>&1 || say "WARNING: the verify build of $task was not reaped"
   say "merged ${sha:0:9} before its verify (main-repair)"; return 0
 }

@@ -323,7 +323,7 @@ These are hard rules. Past Architect runs have wasted 60+ minutes wrestling with
      2. **The error names an identifier your diff changed** — it appears on a `+` or `-` line of `git diff origin/main...HEAD -- '*.rs'`. For `E0061`, whose message omits the function, read the name off the call at the reported line.
      3. **The fix is local to uses of that identifier**: add the arms, update the call, supply the field — in an existing `.rs` file, each edited hunk mentioning the identifier and removing at most 3 lines. Not a refactor of the surrounding code.
 
-     That is the cheap test, and it decides the common case: an error naming something the task did not change cannot have been caused by it. **Fall back to the base comparison only when genuinely ambiguous** — a qualifying code whose identifier reaches the file only through a macro, a glob import or a trait bound, so it is not textually in the diff. Then build the base once, in a throwaway worktree under the semaphore (`git worktree add --detach /tmp/base-{task-id} "$(git merge-base HEAD origin/main)"`, clippy `--all-targets` there, `git worktree remove` after): the error present there is not yours.
+     That is the cheap test, and it decides the common case: an error naming something the task did not change cannot have been caused by it. **Fall back to the base comparison only when genuinely ambiguous, and never while `ARCHITECT_CLOUD_LANE=1`** (the VM compares with the base itself, and `cargo-sem.sh` refuses here) — a qualifying code whose identifier reaches the file only through a macro, a glob import or a trait bound, so it is not textually in the diff. Then build the base once, in a throwaway worktree under the semaphore (`git worktree add --detach /tmp/base-{task-id} "$(git merge-base HEAD origin/main)"`, clippy `--all-targets` there, `git worktree remove` after): the error present there is not yours.
    - **Everything else outside your list stays an escalation**, exactly as before: any other error code, every lint and warning, any error also present at the base, and anything you cannot tie to your diff. Do not edit it; comment it and `escalate to operator` — unless this is a main-repair task (next bullet).
 
      **When every error left is one already on `main`, record that before you escalate**, so the escalation clears itself once `main` moves. **This holds whether or not you built.** Declining to relaunch because a source read shows `main` still broken is the same escalation and needs the same marker: the requeue script deletes the marker when it re-dispatches you, so an escalation that skips writing a fresh one leaves the task `blocked` with nothing left to wake it when `main` is fixed:
@@ -404,6 +404,13 @@ detached watcher and cleared by the next offload that omits it:
 `main` is in scope, and acceptance admits its declared fixes to existing Rust
 files outside the task's own — without it a second break on `main` is reported
 as not the task's, and the fix strands.
+
+**A `data-only` task gets the checks and no build.** When the Dispatcher marked the task
+(`{task-id}.no-cargo`) and its diff holds nothing cargo reads (`reads-cargo.sh`), `offload`
+sends `scripts/verify.sh` alone, on a first run and on every retry. It decides, not you:
+offload as always. `{task-id}.cloud.nocargo` says the last run was one. Land its green
+with `land.sh` only, which posts the `nocargo` status; the block in §Landing would claim
+a cargo run that never happened.
 
 `{verify-task-id}` is your own `Verify:` subtask id, substituted as a literal
 exactly as in `local-verify.sh`. It is what the completion wake binds to;
@@ -778,6 +785,9 @@ panics that `cargo test --lib` never exercises — the lib unit tests run under
 `MinimalPlugins` and never initialize real system access, asset loading, or world
 generation, so query-conflict (B0001), missing-resource, and worldgen panics slip
 straight through the normal gate.
+
+**Skip it while `ARCHITECT_CLOUD_LANE=1`.** It is a whole build of the game on the
+operator's machine, `cargo-sem.sh` refuses it, and the Tester boots `main` every night.
 
 This is **advisory and non-blocking**: it NEVER fails the task, NEVER writes the
 verify sentinel, and runs only *after* the PR already exists. Its only possible

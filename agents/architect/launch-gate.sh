@@ -25,9 +25,11 @@
 # a dead session) frees the slot for the next. After PROBE_MAX_WAIT a probe goes
 # even if `main` stood still, so two wrong markers cannot stop the lane for good.
 #
-# NEVER HELD FOR A RED MAIN: a main-repair, which is the way out of it, and an
-# `op-*` branch, which the operator started by hand. Their passes prove nothing
-# about `main` either, since they may carry the fix. The usage limit holds both.
+# NEVER HELD FOR A RED MAIN: a main-repair, which is the way out of it, an
+# `op-*` branch, which the operator started by hand, and a run with no cargo in it
+# (a commit gate, `gate-*`, or a task whose diff holds nothing cargo reads), which a
+# broken build cannot fail. Their passes prove nothing about `main` either, since they
+# may carry the fix or built nothing. The usage limit holds them all.
 # A group (`op-group-<n>`, group_prs.py) is neither: it is ordinary PRs built
 # together, and when every PR waits in one, only a group can show `main` is fixed.
 #
@@ -67,8 +69,8 @@ watched() { local pid; pid="$(cat "$S/$1.pid" 2>/dev/null)"; [ -n "$pid" ] && ki
 
 # Exempt from the red-main hold, and no evidence about main when they pass.
 own_errand() {
-  case "$1" in op-*) is_group "$1" || return 0 ;; esac
-  [ -f "$S/$1.cloud.main-repair" ]
+  case "$1" in gate-*) return 0 ;; op-*) is_group "$1" || return 0 ;; esac
+  [ -f "$S/$1.cloud.main-repair" ] || [ -f "$S/$1.cloud.nocargo" ]
 }
 
 # Whether main's move from $1 to $2 can change a build. A docs-only merge cannot,

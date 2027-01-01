@@ -154,7 +154,8 @@ minutes.
    | `Verify:` or `Review:` `blocked` with no hold, any other cause | *(Dispatcher, `escalation_hold`)* Once no run, build or unread result is on it, the stage gets the hold its cause names: its parent's hold when the parent is held; on a base-red marker `until_merge` on the live main-repair, else `other` naming the requeue (`requeue-base-red.sh` re-dispatches it either way); `planner` when the branch merges clean (a fix outside the task's files or a scope pick: the Planner files the fix stage or widens the scope) or `main` deleted a file it modifies; `operator` for any other conflict. A stage escalates by parking `blocked`, and nothing releases one with no hold. |
    | Reviewer done, `needs-build` | *(Dispatcher)* Assign Architect on the same task branch. |
    | Reviewer done, `data-only`, diff touches data Rust loads | *(Dispatcher)* `git -C .paperclip/worktrees/{task-id} diff --name-only origin/main...HEAD \| grep -qE '^assets/(packs\|engine\|locales)/'` → dispatch a `Verify:` exactly as for `needs-build`. Decide by the diff, not the label: the label was guessed at intake, and `load_shipped()` / `load_from_file()` unit tests read these files, so a data-only change can fail `cargo test --lib` with no Rust touched. → [why a data change needs cargo](rationale/data-only-needs-cargo.md) |
-   | Reviewer done, `data-only`, no such path | Architect opens PR (no cargo); parent goes `done` after merge. |
+   | Reviewer done, `data-only`, no such path | *(Dispatcher)* Dispatch a `Verify:` all the same. The cloud lane sees that the diff holds nothing cargo reads and runs the project's checks alone, with no build, on every retry too; `land.sh` opens the PR on its green. You see this row only while the lane is off: label nothing, run no check, and leave it for when the lane is on. |
+   | Reviewer done, no label and no such path | Add the `data-only` label (`needs-build` if the task body asks for Rust). The Dispatcher's next sweep dispatches the `Verify:`. |
    | Rebase task `in_review` (Worker), parent `in_review`, `merge-tree` clean, tree clean | *(Dispatcher)* Mark the rebase `done` citing the clean `merge-tree`, cancel the `blocked` Verify it superseded (or resume the `blocked` Review it held), and if the parent's open PR head is not the rebased head, dispatch a fresh `Verify:`. A rebase that conflicts again gets the next rebase within §Landing sweep step 3's cap. A rebase past that cap, a non-split `modify/delete`, or one whose parent is `blocked` gets no rebase: the Dispatcher holds the blocked stage on its cause instead (`operator` past the cap, `planner` for a `modify/delete`, the parent's own hold under a held parent), and whoever the hold names classifies the conflict per §Landing sweep step 3. |
    | Rebase task `in_review` (Worker), parent `done` or `cancelled` | *(Dispatcher)* Nothing will read the rebase, so cancel it citing the parent's status. First check the rebased branch for commits not on `origin/main` (`git log origin/main..task/{id}`): if there are any, leave it `in_review` and put the commit list in your record, as for a branch that fails the teardown gate. The same applies to any Worker follow-up subtask under a `done` or `cancelled` parent. |
    | Architect `done` (branch on origin → PR exists) | Mark parent `done` after the PR merges. |
@@ -503,8 +504,8 @@ For each parent `{task-id}`:
    `{verify-id}.*` sentinels (except `.log`/`.freshness`) into
    `~/.cache/paperclip-verify/stale-operator-archive/`, exactly as for a stale red sentinel, and
    re-dispatch the Verify with a comment naming the base and the listed commits. It counts toward
-   `Verify re-dispatch: N`, so the existing cap bounds it. No `.base` (a no-cargo `data-only`
-   land) → skip this gate.
+   `Verify re-dispatch: N`, so the existing cap bounds it. No `.base` → nothing was
+   verified: do not land it (step 4).
 
    A green build on an old base plus a clean textual merge does not prove the two compose. A
    commit to the same file is where they fail to: the change merges cleanly and then breaks a test
@@ -536,11 +537,9 @@ For each parent `{task-id}`:
      operator's call. → [why a closed PR is a decision, not an absence](rationale/closed-pr-is-a-decision.md)
    - **Open PR** → publish the verified tip if the PR does not already carry it, then step 5.
      **If the PR is a draft** (`isDraft`, add it to the `--json`) it was opened when the verify
-     launched and still carries the pending body. After the publish and the status below, run the
-     same landing gate as **Nothing at all**, generate the body (`generate_pr_body.py {task-id}`,
-     no `--draft`), then `gh pr edit task/{task-id} --title "<task title>" --body-file "$BODY"` and
-     `gh pr ready task/{task-id}`. A red gate or a failed generator leaves it a draft: block the
-     parent as for **Nothing at all**. A draft is never a landing; the Dispatcher ignores it.
+     launched and still carries the pending body: land it through `land.sh` exactly as for
+     **Nothing at all**, which publishes the tip, checks it and marks the draft ready. Do none of
+     that by hand. A draft is never a landing; the Dispatcher ignores it.
      Compare `H=$(git -C .paperclip/worktrees/{task-id} rev-parse HEAD)` with
      `O=$(git rev-parse origin/task/{task-id})`:
      - `H == O` → nothing to publish.
@@ -554,7 +553,7 @@ For each parent `{task-id}`:
      Then make sure the PR head carries `pipeline/verify`, the status `main`'s branch
      protection requires (`gh api repos/{owner}/{repo}/commits/<head>/status`). If it
      lacks one and the head is `H` (equal, or after an ancestor push), post
-     `"$HOME/code/paperclip/agents/architect/post-verify-status.sh" cargo "$H" "cargo green per verify sentinel"` — the same
+     `"$HOME/code/paperclip/agents/architect/post-verify-status.sh" cargo "$H" "cargo green per verify sentinel"` (`nocargo` in place of `cargo` when `{task-id}.cloud.nocargo` exists) — the same
      cargo-green sentinel this sweep lands on. After the diverged publish, post
      `"$HOME/code/paperclip/agents/architect/post-verify-status.sh" carry <merge-commit> "$H" "republished verified tip"`; it
      refuses unless the merge commit's tree is `H`'s and `H` is already green, so post
@@ -564,41 +563,23 @@ For each parent `{task-id}`:
      Skipping this is how rebased tips stayed local while their PRs kept the stale pre-rebase head.
      GitHub then showed the PR as conflicting while the clean-merge gate passed, because the gate
      tests the local branch. → [why an open PR still needs the push](rationale/publish-rebased-tip.md)
-   - **Nothing at all** → `git push origin task/{task-id}` — or, if the branch is already
-     on origin, publish the worktree's tip exactly as in the **Open PR** case above (skipping the
-     push opens the PR on whatever stale head origin holds) — then **generate the body — never write it by hand**:
+   - **Nothing at all** → land it with the script. It also has to **generate the body — never write it by hand**:
 
      ```sh
-     # Landing gate first: no workflow runs the per-change checks, so this is them.
-     # It runs on the landing slot pool, so it does not queue behind self-checks.
-     (cd "$PAPERCLIP_PROJECT" && VERIFY_SEM_DIR="/tmp/verify-sem-$(id -u)-land" VERIFY_SEM_SLOTS=1 pixi run -e dev verify --head "$(git -C "$PAPERCLIP_PROJECT/.paperclip/worktrees/{task-id}" rev-parse HEAD)") \
-       || { echo "landing gate red on task/{task-id} — block the parent with the failing stages; no PR"; exit 1; }
-     BODY=$(mktemp)
-     (cd "$PAPERCLIP_PROJECT" && pixi run -e dev python scripts/generate_pr_body.py {task-id}) > "$BODY" \
-       && gh pr create --head task/{task-id} --base main --title "<task title>" --body-file "$BODY"
-     # The status main requires, on the head just published. data-only has no
-     # cargo, so it gets `nocargo`, which refuses a diff that touches Rust.
-     H=$(git -C "$PAPERCLIP_PROJECT/.paperclip/worktrees/{task-id}" rev-parse HEAD)
-     if [ -f "$VERIFY_DIR/{task-id}.base" ]; then
-       (cd "$PAPERCLIP_PROJECT" && "$HOME/code/paperclip/agents/architect/post-verify-status.sh" cargo "$H" "cargo green per verify sentinel; landing gate green")
-     else
-       (cd "$PAPERCLIP_PROJECT" && "$HOME/code/paperclip/agents/architect/post-verify-status.sh" nocargo "$H" "data-only; landing gate green") \
-         || echo "data-only task/{task-id} touches Rust — block the parent: it needs the Architect"
-     fi
+     "$HOME/code/paperclip/agents/architect/land.sh" {task-id} {verify-id} "<task title>"
      ```
 
-     **A red landing gate means no PR.** It runs `scripts/verify.sh` (guards,
-     `validate_game_data`, `schema_regen`, scoped pytest, asset bytes) on the
-     branch head, and no GitHub workflow runs those per change any more. So a PR
-     opened past it is checked by nothing until the weekly run. Block the parent
-     and quote the failing stages; for a `needs-build` task, re-dispatch the
-     Architect only if the failure is in the task's own files.
+     It syncs the branch, has the cloud run the project's landing gate on any head nothing has
+     checked, pushes, posts the status `main` requires and opens the PR.
+     → [why the body is generated](rationale/generated-pr-body.md) **Exit 0** → landed. **Exit 2**
+     → a cloud run is out; leave it, the Dispatcher lands it on the answer. **Exit 1** → its last
+     line says what needs someone: block the parent with that line, or for a `needs-build` task
+     re-dispatch the Architect if the failure is in the task's own files.
 
-     The generator copies the reasons from the task description and the branch's commit
-     messages, states Review focus as *not assessed*, and checks the result before printing.
-     **Non-zero exit → do not open the PR.** Its stderr names the section the record could not
-     fill; block the parent with that message rather than hand-writing a body around it.
-     → [why the body is generated](rationale/generated-pr-body.md)
+     **A red or missing gate means no PR**, and **you never run the gate yourself**: no
+     `pixi run -e dev verify`, no guard, no test, on this machine. No workflow runs those checks
+     per change, so a PR opened past them is checked by nothing. A task with no green sentinel has
+     not been verified: it needs its `Verify:` (stage table), not a landing.
 5. **Record.** Mark the Verify subtask `done` (goal = cargo-green + PR
    *opened*, now met). Comment the PR link on the parent; leave the parent
    `in_review` until the human merges (step 2d tears down on merge).

@@ -601,6 +601,14 @@ RESUME_MAX="${CARGO_SEM_RESUME_MAX:-4}"
 # queue. Escape hatch CARGO_SEM_ALLOW_CHAIN=1 if a genuine single-slot chain is
 # ever needed. The regex counts `cargo` only as a command word — `/tmp/cargo-x`,
 # `~/.cargo/bin`, and `CARGO_INCREMENTAL=0` do not match.
+#
+# Before that: with the cloud lane on, no agent builds here at all. The lane and local
+# builds are exclusive, and a rule in an instruction file did not keep cargo off the
+# operator's machine: an optional smoke run or a look at the base is a whole build too.
+if [ "${ARCHITECT_CLOUD_LANE:-}" = 1 ]; then
+  printf 'cargo-sem.sh: refused: ARCHITECT_CLOUD_LANE=1, so builds run in the cloud (cloud-verify.sh offload), never here.\n' >&2
+  exit 64
+fi
 if [ "${CARGO_SEM_ALLOW_CHAIN:-0}" != "1" ]; then
   _ncargo=$(printf '%s' "$*" | grep -oE '(^|[;&|[:space:]])cargo[[:space:]]' | grep -c '' || true)
   if [ "${_ncargo:-0}" -gt 1 ]; then

@@ -10,7 +10,10 @@ whole instruction set. This script runs those rows directly:
   Worker done, committed, clean tree      -> Review subtask, and push the branch with
                                              a draft PR (publish-draft.sh, detached)
   Reviewer done, needs-build              -> Verify subtask
-  Reviewer done, data-only, data touched  -> Verify subtask
+  Reviewer done, data-only                -> Verify subtask; with nothing cargo reads in
+                                             the diff, the cloud runs the checks and no build
+                                             (`.no-cargo`, cloud-verify.sh). Lane off: that
+                                             case is handed off
   rebase finished, merge-tree clean       -> close it, re-Verify the parent
                                              (or resume the Review it held)
   stage blocked on a merge conflict       -> Rebase subtask, Worker slots allowing
@@ -41,7 +44,8 @@ whole instruction set. This script runs those rows directly:
   free Worker slots, promotion open         -> promote backlog (promote.py); candidates
                                              needing judgment go to the Coordinator
   roadmap commits off main, no Planner run  -> publish them (planner/publish-roadmap.sh,
-                                             detached); refused -> one Planner task
+                                             detached: one run sends them to be checked,
+                                             the next merges); refused -> one Planner task
   verify sentinel not yet routed            -> settle it without a model, or wake the
                                              Architect on that Verify once
   Verify dispatched, cloud lane on          -> it waits to be built with others, at most
@@ -175,6 +179,8 @@ RELEASE_KINDS = {"until_merge": "merge", "until_pr": "pr"}
 #: to the Planner rather than leaving it in the blocked pool, as `todo`: the
 #: server fires no assignment wake on a `blocked` (or `backlog`) task.
 PLANNER_HOLD = "planner"
+#: Why a data-only task with nothing for cargo is handed off: `checks_in_cloud` answers it.
+CHECKS_ONLY = "Reviewer done, data-only with nothing cargo reads"
 #: The one Planner task a refused roadmap publish files, matched by title.
 PUBLISH_REFUSED = "Roadmap commits will not publish"
 #: Seconds between two tries, and the most one may take: its guards run in about a minute.
@@ -626,7 +632,7 @@ def next_stage(parent: dict, children: list[dict], git: GitState, pr_head: str |
         if any(CARGO_PATH.search(path) for path in git.changed):
             return Decision("verify", "Reviewer done, diff touches Rust or data Rust loads")
         if label == "data-only":
-            return Decision("handoff", "Reviewer done, data-only with nothing cargo reads")
+            return Decision("handoff", CHECKS_ONLY)
         return Decision("handoff", "Reviewer done, no label and nothing cargo reads")
     ruling = ruling_verify(stages)
     if ruling:
@@ -637,6 +643,31 @@ def next_stage(parent: dict, children: list[dict], git: GitState, pr_head: str |
         # Landing and the merge sweep own everything after a verify.
         return Decision("skip", "verify finished; landing owns it")
     return Decision("handoff", f"last stage {stage} ended {last['status']}")
+
+
+def checks_in_cloud(decision: Decision) -> Decision:
+    """A Verify for a `data-only` task that needs the project's checks and no build.
+
+    The Coordinator used to run those checks on the operator's machine before it opened the
+    PR. They are a cloud run like any other now, so the task takes the same path as a build:
+    fixed by the VM, landed by land.sh, no model. Only with the cloud lane on. A local
+    Verify is a whole cargo build, which this task does not need.
+    """
+    if decision.reason == CHECKS_ONLY and os.environ.get("ARCHITECT_CLOUD_LANE") == "1":
+        return Decision("verify", CHECKS_ONLY)
+    return decision
+
+
+def mark_no_cargo(api: Api, parent: dict | None) -> None:
+    """Tell every cloud run of a `data-only` task that it may not need cargo.
+
+    cloud-verify.sh judges the diff itself on each run; the mark only says the task was not
+    filed as a build, so one that was never loses its build to a diff that looks harmless.
+    """
+    if not parent or api.dry_run or pipeline_label(parent) != "data-only":
+        return
+    VERIFY_DIR.mkdir(parents=True, exist_ok=True)
+    (VERIFY_DIR / f"{parent['identifier']}.no-cargo").touch()
 
 
 def after_cancelled_verify(verify: dict, rebases: list[dict], git: GitState) -> Decision:
@@ -1256,10 +1287,15 @@ def create_verify(api: Api, agents: dict, parent: dict, after: dict, git_st: Git
     wt, branch = worktree_lines(parent["identifier"])
     held = "" if dispatch else "\nIntended assignee: Architect (held — no verify capacity free)\n"
     where = ", ".join(f"`{p}`" for p in git_st.changed) or "(see branch)"
+    no_cargo = pipeline_label(parent) == "data-only" and not any(CARGO_PATH.search(p) for p in git_st.changed)
     body = (
         f"worktree: {wt}\nbranch:   {branch}\n\n"
-        "**What** — Run `cargo clippy --all-targets` and `cargo test` against the worktree above, "
-        "fix what they report, commit, and open the PR.\n\n"
+        + ("**What** — Run the project's checks (`scripts/verify.sh`) on the worktree above through "
+           "`cloud-verify.sh offload`, and land it. No cargo: the change holds nothing it reads.\n\n"
+           if no_cargo else
+           "**What** — Run `cargo clippy --all-targets` and `cargo test` against the worktree above, "
+           "fix what they report, commit, and open the PR.\n\n")
+        +
         f"**Why** — {issue_link(parent['identifier'])}: {parent['title']}. "
         f"{after['title'].split(':')[0].split()[0]} {issue_link(after['identifier'])} is done.\n\n"
         f"**Where** — {where}\n{held}"
@@ -1390,6 +1426,11 @@ def inherit_cloud_lane(roster: list[dict]) -> None:
         os.environ["ARCHITECT_CLOUD_LANE"] = "1"
     else:
         os.environ.pop("ARCHITECT_CLOUD_LANE", None)
+
+
+def lane_flag() -> str:
+    """The lane as op-merge.sh and publish-roadmap.sh read it: unset means on to them, so off is said."""
+    return "1" if os.environ.get("ARCHITECT_CLOUD_LANE") == "1" else "0"
 
 
 def cancel_orphan_stages(api: Api) -> list[str]:
@@ -1625,7 +1666,7 @@ def sweep(api: Api, project: Path) -> None:
             branch = f"task/{parent['identifier']}"
             stages = ordered_stages(children)
             landed = branch not in pr_heads and unlanded_verify(stages) is not None and pr_merged(branch)
-            decision = decide(parent, children, git_st, pr_heads.get(branch), landed)
+            decision = checks_in_cloud(decide(parent, children, git_st, pr_heads.get(branch), landed))
             parked = parked_stage(stages)
             if decision.reason == BLOCKED_STAGE and parked and not parked[1].get("hold"):
                 blocked = parked[1]
@@ -1657,6 +1698,7 @@ def sweep(api: Api, project: Path) -> None:
                 create_review(api, agents, parent, git_st)
                 start_publish(api, parent)
             elif decision.kind == "verify":
+                mark_no_cargo(api, parent)
                 # The stage this Verify answers: the Review that passed, or the
                 # Verify that was closed without landing anything.
                 after = unlanded_verify(stages) or max(
@@ -1901,6 +1943,7 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
             repair = not verify.get("parentId")
             parent_issue = None if repair else api.get(f"/issues/{verify['parentId']}")
             parent = verify["identifier"] if repair else parent_issue["identifier"]
+            mark_no_cargo(api, parent_issue)  # one filed before the mark existed
             mine = verify.get("assigneeAgentId") == agents.get("Dispatcher")
             if not repair and landing_running(parent):
                 # land.sh may remove the sentinel or start a build mid-run; nothing
@@ -2794,7 +2837,8 @@ def merge_main_repairs(api: Api, project: Path, prs: list[dict]) -> None:
             # A gate pool of its own: a red `main` holds up everything queued in the others.
             proc = start_detached(
                 [str(HERE.parent / "architect" / "op-merge.sh"), str(pr["number"])], out_f, rc_f, cwd=project,
-                PAPERCLIP_PROJECT=str(project), VERIFY_SEM_STAMP=str(stamp), VERIFY_SEM_SLOTS="1",
+                PAPERCLIP_PROJECT=str(project), ARCHITECT_CLOUD_LANE=lane_flag(),
+                VERIFY_SEM_STAMP=str(stamp), VERIFY_SEM_SLOTS="1",
                 VERIFY_SEM_DIR=f"/tmp/verify-sem-{os.getuid()}-repair")
             pid_f.write_text(f"{proc.pid} {issue['id']} {sha}\n")
 
@@ -3051,7 +3095,8 @@ def collect_publish(api: Api, planner: str | None) -> None:
             "assigneeAgentId": planner,
         }, "roadmap file Planner task: publish refused")
     if rc != 1:  # not a verdict on these commits, so nothing to remember them by
-        save_state("roadmap-publish.json", {"at": time.time()}, api.dry_run)
+        kept = {k: v for k, v in load_state("roadmap-publish.json").items() if k == "answered"}
+        save_state("roadmap-publish.json", {**kept, "at": time.time()}, api.dry_run)
     if not api.dry_run:
         for f in (pid_f, out_f, rc_f):
             f.unlink(missing_ok=True)
@@ -3068,7 +3113,7 @@ def publish_roadmap(api: Api, agents: dict, project: Path) -> None:
     planner = agents.get("Planner")
     collect_publish(api, planner)
     worktree = Path(f"{project}-planner")
-    if not worktree.is_dir() or publish_running():
+    if not worktree.is_dir() or publish_running() or watcher_alive("gate-roadmap"):
         return
     refs = subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/heads/planner/roadmap"],
                           cwd=worktree, capture_output=True, text=True, timeout=60)
@@ -3080,13 +3125,22 @@ def publish_roadmap(api: Api, agents: dict, project: Path) -> None:
     tried = f"{head} {git(worktree, 'rev-parse', 'origin/main').strip()}"
     state = load_state("roadmap-publish.json")
     waited = time.time() - state.get("at", 0)
-    if waited < PUBLISH_PAUSE or (state.get("tried") == tried and waited < HANDOFF_RESEND):
+    # The cloud's answer on commits already sent out is acted on at once.
+    answered = (VERIFY_DIR / "gate-roadmap.exit").exists() and state.get("answered") != gate_answer()
+    if not answered and (waited < PUBLISH_PAUSE or (state.get("tried") == tried and waited < HANDOFF_RESEND)):
         return
     if api.dry_run:
         print(f"DRY roadmap publish {head[:9]}: would start publish-roadmap.sh", flush=True)
         return
     if start_roadmap_publish(project):
-        save_state("roadmap-publish.json", {"tried": tried, "at": time.time()}, False)
+        save_state("roadmap-publish.json", {"tried": tried, "at": time.time(), "answered": gate_answer()}, False)
+
+
+def gate_answer() -> str:
+    """Which answer of the roadmap's cloud check is on disk, or "" for none."""
+    with contextlib.suppress(OSError):
+        return str((VERIFY_DIR / "gate-roadmap.exit").stat().st_mtime)
+    return ""
 
 
 def start_roadmap_publish(project: Path) -> bool:
@@ -3097,7 +3151,8 @@ def start_roadmap_publish(project: Path) -> bool:
     try:
         proc = subprocess.Popen(
             ["bash", "-c", script, str(HERE.parent / "planner" / "publish-roadmap.sh")],
-            env={**os.environ, "PAPERCLIP_PROJECT": str(project), "OUT": str(out_f), "RC": str(rc_f)},
+            env={**os.environ, "PAPERCLIP_PROJECT": str(project), "ARCHITECT_CLOUD_LANE": lane_flag(),
+                 "OUT": str(out_f), "RC": str(rc_f)},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,  # outlives the sweep
         )

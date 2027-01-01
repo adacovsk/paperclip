@@ -87,6 +87,11 @@ fi
 # `.cloud.built-verdict` and `.cloud.built-note` carry what the build established across
 # that run; `gated` is the gate's own PASS on exactly this head.
 # The last run counts, as in cloud-verify.sh's gate_green.
+#
+# A `data-only` task's verify ran the checks and no cargo (`.cloud.nocargo`), and the PR
+# and the status say so. post-verify-status.sh's `nocargo` refuses a diff that holds Rust.
+built=cargo; green="cargo green"
+[ ! -e "$S/$task.cloud.nocargo" ] || { built=nocargo; green="no cargo needed"; }
 covers_gate() { grep -E '^cmd: .*scripts/verify\.sh( .*)? = [0-9]+$' <<< "$1" | tail -1 | grep -E ' = 0$' >/dev/null; }
 gated=""
 if [ -e "$S/$task.cloud.gate" ]; then
@@ -173,10 +178,10 @@ if [ -z "$gated" ] && [ "$old" != "$main" ]; then
   # relaunch-verify.sh said land, so main's advance either cannot reach this branch
   # or past the freshness cap. Say which: the cap lands an unbuilt advance.
   if "$FRESHNESS" "$old" "$main"; then
-    note="cargo green on an older main; rebased onto main unbuilt (freshness cap)"
+    note="$green on an older main; rebased onto main unbuilt (freshness cap)"
     say "FRESHNESS CAP HIT: landing on ${main:0:9} without re-verifying the latest advance"
   else
-    note="cargo green; main advanced since, sharing no file, data directory, data reader or symbol with this branch"
+    note="$green; main advanced since, sharing no file, data directory, data reader or symbol with this branch"
   fi
   # The cloud verdict's verify.sh judged the branch on the old main, so it cannot
   # stand in for the gate on the head this sync just made. The "shares nothing"
@@ -205,7 +210,7 @@ fi
 git push --no-verify -q -u origin "$branch" > "$S/$task.land-gate.log" 2>&1 \
   || model "push of $branch was rejected (output in $task.land-gate.log)"
 note="${note:+$note; }landing gate: scripts/verify.sh green in the cloud"
-"$STATUS" cargo "$head" "${note:-cargo clippy + test --lib green, landing gate green}" >/dev/null 2>&1 \
+"$STATUS" "$built" "$head" "$note" >/dev/null 2>&1 \
   || say "WARNING: pipeline/verify not posted on $head; the PR cannot merge until it is"
 
 if [ -z "$prs" ] || [ -n "$draft" ]; then
@@ -215,6 +220,7 @@ if [ -z "$prs" ] || [ -n "$draft" ]; then
     [ "$branch" = "task/$task" ] \
       || printf '\n## Pipeline verify\n- cloud verify of %s: cargo clippy, cargo test --lib and scripts/verify.sh green\n' "${head:0:9}"
     grep -E '^out-of-scope:' <<< "$verdict" | sed 's/^/- /'
+    [ "$built" = cargo ] || echo "- no cargo: the change holds nothing it compiles or its tests read; scripts/verify.sh green in the cloud"
     [ -n "$verdict" ] || echo "- local build: clippy --all-targets -D warnings and cargo test --lib green; every commit is the Worker's or the Reviewer's, no Architect fix"
     [ -z "$note" ] || echo "- note: $note"
     [ -z "$skip_schema" ] || echo "- $skip_schema"

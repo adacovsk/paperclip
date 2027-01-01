@@ -92,7 +92,8 @@ Leaving fill undone is a normal fire (name it in the summary so the next fire st
    - **Close the spine here — *publish*: commit, then run `"$HOME/code/paperclip/agents/planner/publish-roadmap.sh"`.** It merges `origin/main`, runs every project guard the roadmap can break, pushes, opens the PR, posts the status `main` requires and merges. Do not run `pixi run -e dev verify` or push by hand first: that gate is minutes long and fails on faults the roadmap did not cause. → [why](rationale/publish-is-a-script.md) Read its last line:
      - `merged` or `every roadmap commit is on main` → published.
      - `refused: …` → fix what it names, commit, run it again.
-     - `not published, try again: …` → run it once more, then carry on. The Dispatcher publishes what is left once this run ends.
+     - `not published, try again: the checks of … are out` (or *were sent*) → normal: the guards run in the cloud, about ten minutes. **Carry on, and do not wait or poll for them.** The Dispatcher merges that commit when they pass, and what you commit meanwhile goes with the next publish. What is not on `main` yet is filed by your next fire.
+     - `not published, try again: …` for any other reason → run it once more, then carry on. The Dispatcher publishes what is left once this run ends.
 
      **Publish after every section or prune you commit, not once at the end.** Step 8a files from `main`, so an unpublished commit restocks nothing.
 8. **Restock `docs/ROADMAP.md` to a band** (fill). → [why a band, and why this shape](rationale/band-not-cap.md)
