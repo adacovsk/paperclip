@@ -993,10 +993,10 @@ check "refusals do not use up the retries" "$(wc -l < "$DIR/launches" | tr -d ' 
 check "  ...and the session that came up is watched" "$([ -f "$CLOUD_VERIFY_DIR/AA-44.cloud.started" ] && echo yes || echo no)" yes
 check "  ...each refused session deleted" "$(grep -c '^DELETE session_01ABCDEFGH$' "$DIR/session.calls")" 5
 live() { printf '#!/usr/bin/env bash\n[ "$1" = LIVE ] && cat %s\nexit 0\n' "$DIR/live" > "$BIN/session"; chmod +x "$BIN/session"; echo "$1" > "$DIR/live"; }
-live 32; rm -f "$DIR/launches"
+live 28; rm -f "$DIR/launches"
 "$CV" launch AA-45 task/AA-45 >/dev/null 2>&1 & waiter=$!
-sleep 1; check "32 connected -> the launch waits" "$([ -f "$DIR/launches" ] && echo launched || echo waiting)" waiting
-echo 31 > "$DIR/live"; wait "$waiter"
+sleep 1; check "28 connected -> the launch waits" "$([ -f "$DIR/launches" ] && echo launched || echo waiting)" waiting
+echo 27 > "$DIR/live"; wait "$waiter"
 check "  ...and goes when one ends" "$(wc -l < "$DIR/launches" 2>/dev/null | tr -d ' ')" 1
 live "{}"; rm -f "$DIR/launches"
 timeout 10 "$CV" launch AA-45 task/AA-45 >/dev/null 2>&1
@@ -1106,13 +1106,13 @@ check "re-checks and main-repairs go before first builds, oldest first" "$(tr '\
 check "no ticket is left behind, a dead watcher's included" "$(ls -A "$Q" | wc -l | tr -d ' ')" 0
 rm -f "$CLOUD_VERIFY_DIR"/AA-5[0-9].*
 # A re-check that arrives while the account is full passes the first build waiting there.
-live 32; export CLOUD_SESSION="$BIN/session"; rm -f "$DIR/order"
+live 28; export CLOUD_SESSION="$BIN/session"; rm -f "$DIR/order"
 echo 1 > "$CLOUD_VERIFY_DIR/AA-57.freshness"
 for t in 56 57; do
   CLOUD_VERIFY_LAUNCH_SPACING=3 CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
   queued $((t - 55)); sleep 0.3
 done
-echo 31 > "$DIR/live"; wait
+echo 27 > "$DIR/live"; wait
 check "a re-check goes ahead of a first build waiting for a container" "$(tr '\n' ' ' < "$DIR/order")" "AA-57 AA-56 "
 export CLOUD_SESSION="$BIN/session-default"; rm -f "$BIN/session" "$CLOUD_VERIFY_DIR"/AA-5[0-9].*
 
