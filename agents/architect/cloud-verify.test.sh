@@ -405,6 +405,7 @@ launched() { "$CV" launch "$1" "task/$1" >/dev/null 2>&1; cat "$DIR/launch.cmd";
 rm -f "$CLOUD_VERIFY_DIR"/AA-16.cloud.*
 P="$(launched AA-16)"
 check "plain verify forbids rebasing"      "$(printf '%s' "$P" | grep -c 'Do NOT rebase or merge')" 1
+check "the guards run before the first cargo gate" "$(printf '%s' "$P" | grep -nE '^1b\. GUARDS FIRST|^2\. Gate commands' | cut -d: -f2 | cut -c1-2 | paste -sd,)" "1b,2."
 check "plain verify runs at low effort"    "$(printf '%s' "$P" | grep -c -- '--effort low')" 1
 check "plain verify names its model"       "$(printf '%s' "$P" | grep -c -- '--model claude-sonnet-5-6 --effort low --cloud')" 1
 : > "$CLOUD_VERIFY_DIR/AA-16.cloud.resolve"
@@ -562,6 +563,9 @@ check "rollback keeps unrelated edit" "$(tail -1 "$R/src/b.rs")" reseeded
 check "rollback returns to launched head" "$(g rev-parse HEAD)" "$LEASE"
 
 echo "a gate-only run:"
+setup AA-37; commit src/a.rs "fn fixed() {}" fix; publish AA-37
+echo "cmd: PYTHONPATH=scripts bash scripts/verify.sh = 1" >> "$CLOUD_VERIFY_DIR/AA-37.cloud.verdict"
+accept AA-37;                                   check "guards green first and red last -> rejected" "$?" 1
 setup AA-35; : > "$CLOUD_VERIFY_DIR/AA-35.cloud.gate"; publish AA-35
 accept AA-35;                                   check "no commits -> accepted" "$?" 0
 setup AA-36; : > "$CLOUD_VERIFY_DIR/AA-36.cloud.gate"; commit src/a.rs "fn fixed() {}" fix; publish AA-36
@@ -829,6 +833,38 @@ publish AA-77
 accept AA-77;                                   check "edit to a file the split added elsewhere -> rejected" "$?" 1
 check "  ...for that reason (AA-77)" "$(why AA-77 'outside the task')" 1
 rm -f "$CLOUD_VERIFY_DIR"/AA-7[67].cloud.resolve
+
+# A split into thousands of files: the list outgrows a pipe buffer, and a file near
+# its start has to be found in it all the same.
+setup_resolve AA-74; g checkout -q main; g rm -q src/a.rs
+( cd "$R/src" && seq -f 'part_with_a_rather_long_name_%05g.rs' 1 4000 | while read -r n; do echo "// $n" > "$n"; done )
+g add src; g commit -q -m "split wide"; g push -q origin main; ONTO="$(g rev-parse HEAD)"; g fetch -q origin
+sed -i "s/^rebased-onto: .*/rebased-onto: $ONTO/" "$CLOUD_VERIFY_DIR/AA-74.cloud.verdict"; g checkout -q --detach "$ONTO"
+commit src/part_with_a_rather_long_name_00001.rs "fn a2() {}" port; publish AA-74
+accept AA-74;                                   check "a port found early in a very long file list -> accepted" "$?" 0
+rm -f "$CLOUD_VERIFY_DIR/AA-74.cloud.resolve"
+
+# Main keeps each data record in its own file, in another pack; the task edited a
+# shared one. Its record is in scope there, a record it never touched is not.
+OLD_DATA=assets/packs/core/data/en/spells/level_05.spells.json NEW_DATA=assets/packs/player/data/en/spells
+setup_data() {  # task: as setup_resolve, with the task changing `mine` and leaving `other`
+  setup_resolve "$1"; local b='{"spells":{"mine":{"r":1},"other":{"r":1}}}' t='{"spells":{"mine":{"r":2},"other":{"r":1}}}'
+  g checkout -q --detach "$BASE_SHA"; commit "$OLD_DATA" "$b" data; BASE_SHA="$(g rev-parse HEAD)"
+  printf '%s\n' "$t" > "$R/$OLD_DATA"; g commit -qam task; LEASE="$(g rev-parse HEAD)"
+  g checkout -q -B "task/$1" "$LEASE"; g push -qf origin "task/$1"
+  g checkout -q -B main "$BASE_SHA"; g rm -q "$OLD_DATA"
+  commit "$NEW_DATA/mine.spells.json" '{"spells":{"mine":{"r":1}}}' split; commit "$NEW_DATA/other.spells.json" '{"spells":{"other":{"r":1}}}' split2
+  g push -qf origin main; g fetch -q origin; ONTO="$(g rev-parse HEAD)"; g checkout -q --detach "$ONTO"
+  echo "$BASE_SHA" > "$CLOUD_VERIFY_DIR/$1.base"; echo "$LEASE" > "$CLOUD_VERIFY_DIR/$1.cloud.launched-head"
+  echo "refs/heads/cloud-verify/$1/$LEASE" > "$CLOUD_VERIFY_DIR/$1.cloud.ref"
+  sed -i "s/^rebased-onto: .*/rebased-onto: $ONTO/" "$CLOUD_VERIFY_DIR/$1.cloud.verdict"
+}
+setup_data AA-72; commit "$NEW_DATA/mine.spells.json" ' ' port; publish AA-72
+accept AA-72;                                   check "the task's record in the file main gave it -> accepted" "$?" 0
+setup_data AA-73; commit "$NEW_DATA/other.spells.json" ' ' widen; publish AA-73
+accept AA-73;                                   check "a record the task never changed -> rejected" "$?" 1
+check "  ...for that reason (AA-73)" "$(why AA-73 'outside the task')" 1
+rm -f "$CLOUD_VERIFY_DIR"/AA-7[23].cloud.resolve
 
 setup_resolve AA-84 "#[allow(dead_code)] fn a2() {}"; resolved "#[allow(dead_code)] fn a2() {}"; publish AA-84
 accept AA-84;                                   check "the task's own suppression is not charged to the VM -> accepted" "$?" 0

@@ -620,7 +620,7 @@ fi
 #     a red gate comes back to you as a red sentinel. A commit of your own that
 #     touches what cargo builds needs the full verify, so leave GATE_ONLY off.
 if [ "$(cat "$VERIFY_DIR/{task-id}.cloud.head" 2>/dev/null)" != "$(git rev-parse HEAD)" ] \
-   || ! grep -qE '^cmd: .*scripts/verify\.sh( .*)? = 0$' "$VERIFY_DIR/{task-id}.cloud.verdict"; then
+   || ! grep -E '^cmd: .*scripts/verify\.sh( .*)? = [0-9]+$' "$VERIFY_DIR/{task-id}.cloud.verdict" | tail -1 | grep -q ' = 0$'; then
   cp "$VERIFY_DIR/{task-id}.cloud.verdict" "$VERIFY_DIR/{task-id}.cloud.built-verdict" 2>/dev/null
   printf '%s' "${VERIFY_NOTE:-}" > "$VERIFY_DIR/{task-id}.cloud.built-note"
   CLOUD_VERIFY_GATE_ONLY=1 "$HOME/code/paperclip/agents/architect/cloud-verify.sh" offload "{task-id}" "task/{task-id}" "{verify-task-id}" \
