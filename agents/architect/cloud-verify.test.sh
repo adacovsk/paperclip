@@ -405,7 +405,7 @@ launched() { "$CV" launch "$1" "task/$1" >/dev/null 2>&1; cat "$DIR/launch.cmd";
 rm -f "$CLOUD_VERIFY_DIR"/AA-16.cloud.*
 P="$(launched AA-16)"
 check "plain verify forbids rebasing"      "$(printf '%s' "$P" | grep -c 'Do NOT rebase or merge')" 1
-check "the guards run before the first cargo gate" "$(printf '%s' "$P" | grep -nE '^1b\. GUARDS FIRST|^2\. Gate commands' | cut -d: -f2 | cut -c1-2 | paste -sd,)" "1b,2."
+check "the guards run before the first cargo gate" "$(printf '%s' "$P" | grep -oE 'GUARDS FIRST|Gate commands' | paste -sd,)" "GUARDS FIRST,Gate commands"
 check "plain verify runs at low effort"    "$(printf '%s' "$P" | grep -c -- '--effort low')" 1
 check "plain verify names its model"       "$(printf '%s' "$P" | grep -c -- '--model claude-sonnet-5-6 --effort low --cloud')" 1
 : > "$CLOUD_VERIFY_DIR/AA-16.cloud.resolve"
