@@ -24,7 +24,8 @@
 # conflicts with main is offloaded in resolve mode: the VM rebases it, descent is
 # checked against the main commit it rebased onto, and this box (never the VM)
 # publishes the rewritten branch.
-# The operator's merge remains the final gate.
+# The operator's merge remains the final gate, except for a group of PRs, which merges
+# by itself once it passes (group_prs.py).
 #
 # AN INTERRUPTED ACCEPTANCE IS NOT AN ACCEPTANCE. Between the fast-forward and the
 # record of it (for a resolve, a push to origin) the

@@ -43,6 +43,18 @@ lays the group anew on `main` and force-pushes it: a revert would leave the memb
 commits in the history, and GitHub would mark its PR merged. A fix pushed to the group's
 branch is kept and built.
 
+WHEN IT PASSES it is merged here, through op-merge.sh, with nobody asked. A passed group
+that waited for a person was overtaken by other merges, and had to be built again. What
+was built is what has to merge, so it does not merge while:
+
+- `main` is red, its PR is a draft again (how a person holds it), or a member has new
+  commits, a hold, or is being worked on
+- `main` has changed since in something that can interact with the group (the freshness
+  check every landing uses). It is then built again with `main` merged in, at most TRIES
+  times; past that, or when land.sh stopped re-checking it, a person merges it
+
+GROUP_AUTO_MERGE=0 leaves every group to a person.
+
 A group's PR is closed only when fewer than two PRs are left in it, or when it could not
 be sent to be built for GIVE_UP_S.
 
@@ -60,8 +72,8 @@ Files in the verify cache:
 Exit:   0 done, 1 check failed, 2 usage or an unreadable origin.
 Env:    PAPERCLIP_PROJECT (required), XDG_CACHE_HOME, GROUP_SIZE (8), GROUP_MAX_OUT (4),
         GROUP_WAIT_S (2700), GROUP_GENERATED (path prefix, default assets/schemas/),
-        GROUP_GH / GROUP_RELAUNCH / GROUP_LAND / GROUP_CV / GROUP_REAP / GROUP_FRESHNESS
-        (test seams).
+        GROUP_AUTO_MERGE (1), GROUP_GH / GROUP_RELAUNCH / GROUP_LAND / GROUP_MERGE /
+        GROUP_CV / GROUP_REAP / GROUP_FRESHNESS (test seams).
 """
 
 from __future__ import annotations
@@ -92,6 +104,9 @@ TRIES = 2
 #: As launch-gate.sh's PROBE_MAX_WAIT: a wrong blame must not hold a group for good.
 MAIN_WAIT_S = 21600
 GIVE_UP_S = 21600
+AUTO_MERGE = os.environ.get("GROUP_AUTO_MERGE", "1") == "1"
+#: GitHub works out whether a PR merges only after its last push or edit, in some seconds.
+MERGE_TRIES, MERGE_PAUSE_S = 4, 10
 SRC_LOC = re.compile(r"[\w./-]+\.rs:\d+")
 
 
@@ -256,12 +271,14 @@ def body_of(group: dict) -> str:
         "Each was reviewed on its own PR. They share no file except generated ones, and this "
         "branch is their merge onto `main`, built once.\n\n"
         "To leave one out, close its PR: the rest are built again here.\n"
+        + ("\nIt is merged by itself once it passes. To hold it then, convert it to a draft.\n" if AUTO_MERGE else "")
     )
 
 
 def launch(state: dict, members: list[dict], tip: str, files: set[str]) -> None:
     group = {"n": state["next"], "members": members, "files": sorted(files), "status": "building",
-             "errors": [], "fixes": 0, "waits": 0, "wide": False, "land_tries": 0, "sent": time.time()}
+             "errors": [], "fixes": 0, "waits": 0, "stale": 0, "wide": False, "by_hand": False, "land_tries": 0,
+             "sent": time.time()}
     state["next"] += 1
     save(state)  # first: a number used once is never used again, whatever fails below
     key, branch = key_of(group), branch_of(group)
@@ -361,7 +378,7 @@ def moved(group: dict, prs: dict[int, dict]) -> str | None:
 
 
 def view(pr: int) -> dict:
-    return json.loads(gh("pr", "view", str(pr), "--json", "number,state,headRefOid,mergeable"))
+    return json.loads(gh("pr", "view", str(pr), "--json", "number,state,headRefOid,mergeable,isDraft"))
 
 
 def watched(key: str) -> bool:
@@ -417,7 +434,7 @@ def send(state: dict, group: dict, main: str, wide: bool = False, tip: str | Non
         raise RuntimeError(f"{worktree} could not be put on {tip[:9]}")
     # Force: a group laid anew drops commits. Leased on what this step fetched.
     git("push", "--no-verify", "-q", "--force-with-lease", "origin", f"{tip}:refs/heads/{branch_of(group)}")
-    group.update(change, status="unsent", wide=wide)
+    group.update(change, status="unsent", wide=wide, by_hand=False)
     save(state)  # a step killed from here on sends it at the next one
     start(state, group, "retry")
 
@@ -457,7 +474,8 @@ def remake(state: dict, group: dict, main: str, members: list[dict], why: str) -
     kept = {m["pr"] for m in members}
     out = [m for m in group["members"] if m["pr"] not in kept]
     say(f"{key}: built again, {why}" + "".join(f"; #{m['pr']} is left out" for m in out))
-    send(state, group, main, tip=tip, members=members, files=sorted(files), errors=[], fixes=0, waits=0, land_tries=0)
+    send(state, group, main, tip=tip, members=members, files=sorted(files), errors=[], fixes=0, waits=0, stale=0,
+         land_tries=0)
     release(group, out)
     if group in state["groups"]:
         on_pr(group, "edit", "--title", title_of(group), "--body", body_of(group))
@@ -560,6 +578,8 @@ def tend(state: dict, group: dict, main: str, prs: dict[int, dict], finished: di
         if own.get("mergeable") == "CONFLICTING":
             say(f"{key}: conflicts with main, which is merged in")
             send(state, group, main)
+        elif not own.get("isDraft"):
+            merge_group(state, group, finished)
         return
     code = read(STATE / f"{key}.exit")
     if not code:
@@ -576,17 +596,21 @@ def tend(state: dict, group: dict, main: str, prs: dict[int, dict], finished: di
     elif code == "0":
         mark(key, "base-red").unlink(missing_ok=True)
         group.update(errors=[], fixes=0, waits=0)
-        land(state, group, main)
+        land(state, group, main, finished)
     else:
         failed(state, group, main, code)
 
 
-def land(state: dict, group: dict, main: str) -> None:
+def land(state: dict, group: dict, main: str, finished: dict[int, str]) -> None:
     done = run(tool("LAND", "land.sh"), key_of(group), key_of(group), title_of(group))
     said = (done.stdout.strip().splitlines() or ["land.sh said nothing"])[-1]
     say(f"{key_of(group)}: {said}")
+    if "FRESHNESS CAP HIT" in done.stdout:
+        by_hand(group, "main kept changing under it, so its build has not seen all of main")
     if done.returncode == 0:
         group.update(status="ready", land_tries=0)
+        save(state)
+        merge_group(state, group, finished)
     elif done.returncode != 2:
         group["land_tries"] += 1
         if "conflicts with origin/main" in said or group["land_tries"] >= LAND_TRIES:
@@ -594,6 +618,43 @@ def land(state: dict, group: dict, main: str) -> None:
             send(state, group, main)
             return
     save(state)
+
+
+def by_hand(group: dict, why: str) -> None:
+    """Leave a passed group to a person, and say so where they look."""
+    if AUTO_MERGE and not group["by_hand"]:
+        group["by_hand"] = True
+        on_pr(group, "comment", "--body",
+              f"Not merged by itself: {why}. Merge it with `op-merge.sh {group['pr']}` if that is fine.")
+
+
+def merge_group(state: dict, group: dict, finished: dict[int, str]) -> None:
+    """Merge a group that passed, or build it again when `main` has moved into it since."""
+    key = key_of(group)
+    if not AUTO_MERGE or group["by_hand"] or (STATE / ".main-red").exists():
+        return
+    busy = [m for m in group["members"] if finished.get(m["pr"]) != m["head"]]
+    if busy:
+        say(f"{key}: passed, not merged while " + ", ".join(f"#{m['pr']}" for m in busy) + " is held or worked on")
+        return
+    git("fetch", "-q", "origin", "main")  # a group merged earlier in this step moved it
+    main = git("rev-parse", "origin/main")
+    base = git("merge-base", main, f"refs/heads/{branch_of(group)}")
+    if base != main and run(tool("FRESHNESS", "freshness-reverify-needed.sh"), base, main,
+                            cwd=WORKTREES / key).returncode == 0:
+        if group["stale"] >= TRIES:
+            by_hand(group, "main kept changing in ways that can affect it since its last build")
+            return
+        say(f"{key}: main changed since it passed, built again")
+        send(state, group, main, stale=group["stale"] + 1)
+        return
+    for left in reversed(range(MERGE_TRIES)):
+        done = run(tool("MERGE", "op-merge.sh"), str(group["pr"]))
+        if done.returncode != 3 or not left:
+            break
+        time.sleep(MERGE_PAUSE_S)
+    # A merged group is cleaned up at the next step, once GitHub lists its members as merged.
+    say(f"{key}: {(done.stdout.strip().splitlines() or ['op-merge.sh said nothing'])[-1]}")
 
 
 # --- new groups --------------------------------------------------------------
@@ -656,7 +717,7 @@ def load() -> dict:
         state = json.loads((STATE / "groups.json").read_text())
     except FileNotFoundError:
         state = {}
-    fresh = {"errors": [], "fixes": 0, "waits": 0, "wide": False, "land_tries": 0, "sent": 0}
+    fresh = {"errors": [], "fixes": 0, "waits": 0, "stale": 0, "wide": False, "by_hand": False, "land_tries": 0, "sent": 0}
     return {"next": state.get("next", 1), "groups": [{**fresh, **g} for g in state.get("groups", [])]}
 
 
@@ -680,7 +741,7 @@ def step() -> int:
         main = git("rev-parse", "origin/main")
         state = load()
         prs = {p["number"]: p for p in json.loads(
-            gh("pr", "list", "--state", "open", "--limit", "500", "--json", "number,state,headRefOid,mergeable"))}
+            gh("pr", "list", "--state", "open", "--limit", "500", "--json", "number,state,headRefOid,mergeable,isDraft"))}
         candidates = [c for c in json.loads(read(STATE / ".group-candidates.json") or "[]")
                       if prs.get(c["pr"], {}).get("headRefOid") == c["head"]]
         for group in state["groups"]:
@@ -706,7 +767,9 @@ def check(key: str) -> int:
 def status() -> int:
     groups = load()["groups"]
     for g in groups:
-        doing = "waits for main" if mark(key_of(g), "base-red").exists() else g["status"]
+        doing = "merge by hand" if g["by_hand"] else g["status"]
+        if mark(key_of(g), "base-red").exists():
+            doing = "waits for main"
         print(f"{key_of(g)}  #{g['pr']}  {doing:14}  " + " ".join(f"#{m['pr']}" for m in g["members"]))
     print(f"{len(groups)} group(s), {len(list(STATE.glob('*.group-wait')))} PR(s) waiting")
     return 0

@@ -68,7 +68,7 @@ left in the week.
 | `gh` | — | — | ✓ | ✓ | ✓ | ✓ | issues only | ✓ |
 | Network | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
-Only the operator merges task PRs, except a main-repair the Dispatcher merges (¹⁰), and nobody commits to `main` directly.
+Only the operator merges task PRs, except a main-repair (¹⁰) and a group that passed (¹¹), which the Dispatcher's scripts merge, and nobody commits to `main` directly.
 
 1. Only to fix errors its own task caused, or anything on `main` for a main-repair task.
 2. The roadmap has exactly one writer, the `planner/roadmap` branch. The target project's guards fail any task branch, or any other `planner/*` branch, that touches it. The Planner merges its own roadmap PR through `planner/publish-roadmap.sh`, which runs every project guard a roadmap diff can break, because the Coordinator promotes from `main` and an unmerged roadmap restocks nothing. The Dispatcher runs the same script on commits a dead Planner run left behind; it writes none itself. This is the only self-merge, and it never extends to a branch carrying code.
@@ -80,6 +80,7 @@ Only the operator merges task PRs, except a main-repair the Dispatcher merges (�
 8. Review and Verify subtasks, rebase tasks, one main-repair task when several verifies see the same red `main`, and the cancellation of tasks filed twice.
 9. The Architect has no API access. It escalates by ending its run with `PAPERCLIP-ESCALATE: <reason>`, which the server turns into `blocked`.
 10. A `task/*` PR, draft or ready, whose task is a main-repair (`ci-failure` label, `ci-fix:` title, or `Main-repair:` body line), as soon as it is pushed and GitHub reports it mergeable, through `architect/op-merge.sh`. It does not wait for its verify. A red `main` gates every other merge, and a repair can only cost a `main` that is already red. `op-merge.sh` still runs the checks that need no cargo (no suppression, no deleted file, the landing gate) and reaps the repair's build once it merges. A break the repair missed is found by the next verifies' base-red markers, which file the next repair.
+11. An `op/group-<n>` PR, through `architect/op-merge.sh`, once its one build passed. Every PR in it was reviewed on its own, and the group holds fixes its build made, which no one reviewed. See *PRs are built in groups* for what stops it. `GROUP_AUTO_MERGE=0` on the Dispatcher leaves every group to the operator.
 
 ## Task lifecycle
 
@@ -98,7 +99,7 @@ backlog, unassigned                     ← Planner files it from the roadmap's 
         → green: land.sh in the background, or the Architect's Landing block, or the Coordinator's landing sweep
              landing gate → push → PR → {parent}.landed
         → Verify done once the open PR carries the landed head
-  → operator merges the PR (a main-repair: the Dispatcher, as soon as it is pushed)
+  → operator merges the PR (a main-repair: the Dispatcher, as soon as it is pushed; a PR in a group: with its group, once that passes)
   → done                                ← merge-sweep.py, gated on every branch commit being on origin/main; reaps the build, removes worktree and branches <!-- privacy-ok: the pipeline's own scripts, not project source -->
 ```
 
@@ -158,9 +159,13 @@ to be built with others. `architect/group_prs.py`, started by every Dispatcher s
 merges up to eight that share no file onto one `op/group-<n>` branch, opens a PR for it,
 and builds that once:
 
-- green: `land.sh` marks the group's PR ready. The operator merges it with
-  `architect/op-merge.sh <pr>`, which merges every PR in it. To leave one out, close it:
-  the rest are built again in the same group PR
+- green: `land.sh` marks the group's PR ready, and `architect/op-merge.sh` merges it at
+  once, with every PR in it. It waits while `main` is red, while a member has new commits,
+  a hold or a run on it, and while the group's PR is a draft, which is how the operator holds
+  one. When `main` has changed since in something that can interact with it, it is built
+  again with `main` merged in. After two of those the operator merges it, and a comment on
+  the PR says so
+- to leave a PR out, close it: the rest are built again in the same group PR
 - red because of `main`: the group waits. `main` is to blame when another group or a build
   already blamed on `main` fails at the same location. The groups record the usual
   `.base-red` marker, which files the repair. Once `main` changes, it is merged in and the
