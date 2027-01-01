@@ -85,5 +85,13 @@ else
   sed 's/^/      /' "$D/sem.log"
 fi
 
+# --- 5. With the cloud lane on, nothing is built here ------------------------
+env ARCHITECT_CLOUD_LANE=1 bash "$SEM" touch "$D/ran" > "$D/lane.log" 2>&1; rc=$?
+if [ "$rc" -eq 64 ] && [ ! -e "$D/ran" ] && grep -q 'builds run in the cloud' "$D/lane.log"; then
+  ok "the cloud lane's agents cannot build on this machine"
+else
+  fail "ARCHITECT_CLOUD_LANE=1 did not refuse (exit $rc)"
+fi
+
 echo
 [ "$fails" -eq 0 ] && { echo "PASS"; exit 0; } || { echo "FAIL ($fails)"; exit 1; }

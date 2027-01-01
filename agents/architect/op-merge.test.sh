@@ -222,6 +222,21 @@ run PR_TITLE='ci-fix: abc'; check "exit" "$RC" 1
 check "not gated again" "$(grep -c '^gate' "$CALLS")" 0
 has "says it was refused before" "already refused"
 
+echo "the gate runs in the cloud, and only its green merges"
+stub cv "echo \"cv \$*\" >> $CALLS; [ \"\$1\" = gate ] || exit 0; echo \"\${CV_SAYS:-answer}\"; exit \${CV_RC:-0}"
+cloud() { run PR_TITLE='ci-fix: abc' OP_MERGE_GATE= OP_MERGE_CV="$DIR/cv" "$@"; }
+reset; cloud CV_RC=3; check "sent out: exit" "$RC" 3
+check "  asked for exactly the head" "$(grep '^cv' "$CALLS")" "cv gate gate-T-1 $SHA verify"
+check "  no merge, no reap" "$(grep -cE '^(merge|reap)' "$CALLS")" 0
+has "  says it is out" "is out in the cloud"
+cloud CV_RC=4 CV_SAYS="3 cloud runs gave no result"; check "not checked: exit" "$RC" 1
+check "  no merge" "$(grep -c '^merge' "$CALLS")" 0
+has "  says why" "3 cloud runs gave no result"
+cloud; check "green, and not remembered as refused: exit" "$RC" 0
+check "  merged, then forgotten" "$(grep -E '^(merge|cv gate-drop)' "$CALLS" | cut -d' ' -f1,2 | tr '\n' '|')" "merge pr|cv gate-drop|"
+reset; cloud CV_RC=1; check "red: exit" "$RC" 1
+has "  says so" "landing gate is red"
+
 echo "a main-repair that conflicts with main is not built and not merged"
 reset
 run PR_TITLE='ci-fix: abc' PR_MERGEABLE=CONFLICTING; check "exit" "$RC" 1

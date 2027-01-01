@@ -41,6 +41,8 @@ stub guards 'rc=0; for g in bad-roadmap stale-picture; do
 [ -e docs/roadmap/shrunk.md ] && [ "$(cat scripts/roadmap_section_baseline.txt)" = 2 ] && echo 1 > scripts/roadmap_section_baseline.txt
 [ -e "$STATE/guards-die" ] && { echo "no such environment"; exit 1; }
 cp "$2" "$STATE/changed"; exit $rc'
+# The cloud lane is off until the last sections: these guards run here.
+export ARCHITECT_CLOUD_LANE=0
 export PUBLISH_ROADMAP_GH="$DIR/gh" PUBLISH_ROADMAP_STATUS="$DIR/status" PUBLISH_ROADMAP_GUARDS="$DIR/guards"
 
 git init -q --bare -b main "$REMOTE"
@@ -138,6 +140,55 @@ reset; edit docs/roadmap/4.9.md nine
 exec 8>"$XDG_CACHE_HOME/paperclip-verify/roadmap-publish.lock"; flock 8
 check "another publish holds the lock -> 3" "$(run)" 3
 exec 8>&-
+
+echo "with the cloud lane on, the guards run there"
+export ARCHITECT_CLOUD_LANE=1 G="$XDG_CACHE_HOME/paperclip-verify/gate-roadmap"
+# cloud-verify.sh's side: `gate` keeps one answer per commit, `gate-drop` forgets it.
+stub cv 'echo "cv $1 $3" >> "$CALLS"
+case "$1" in
+  gate) [ "$(head -1 "$G.gate-commit" 2>/dev/null)" = "$3" ] || { rm -f "$G.exit"; printf "%s\nguards\n%s\n%s\n" "$3" "$(git merge-base "$3" origin/main)" "$5" > "$G.gate-commit"; echo "the checks of ${3:0:9} were sent to the cloud"; exit 3; }
+    rc="$(cat "$G.exit" 2>/dev/null)"; [ -n "$rc" ] || { echo "the checks of ${3:0:9} are out"; exit 3; }
+    [ "$rc" != 0 ] || echo "${RESULT:-$3}"; [ "$rc" != 1 ] || echo "failed: check_bad "; exit "$rc" ;;
+  gate-drop) rm -f "$G".gate-commit "$G.exit" ;;
+esac'
+export PUBLISH_ROADMAP_CV="$DIR/cv" PUBLISH_ROADMAP_GUARDS=/nonexistent
+answer() { echo "$1" > "$G.exit"; }
+reset; edit docs/roadmap/5.1.md one
+check "the first run sends them out -> 3" "$(run)" 3
+says "  and says the Dispatcher goes on" "the Dispatcher publishes when they pass"
+check "  nothing merged, no PR" "$(main_has docs/roadmap/5.1.md) $(calls 'gh pr')" "no 0"
+check "still out -> 3" "$(run)" 3
+edit docs/roadmap/5.2.md later; op src/main.txt newest
+checked="$(head -1 "$G.gate-commit")"; answer 0
+check "green -> 0" "$(run)" 0
+check "  the checked commit is on main" "$(main_has docs/roadmap/5.1.md)" yes
+check "  the one made meanwhile is not" "$(main_has docs/roadmap/5.2.md)" no
+check "  the status is on the checked commit" "$(grep -c "^status nocargo $checked" "$CALLS")" 1
+check "  the answer is used up" "$(ls "$G".* 2>/dev/null | wc -l | tr -d ' ')" 0
+check "the later commit goes next -> 3" "$(run)" 3
+answer 0; check "  -> 0" "$(run)" 0; check "  on main" "$(main_has docs/roadmap/5.2.md)" yes
+
+reset; edit docs/roadmap/5.3.md three; run > /dev/null; answer 1
+check "red -> 1" "$(run)" 1
+says "  names the guard" "the roadmap edits fail check_bad$"
+check "  nothing on main" "$(main_has docs/roadmap/5.3.md)" no
+check "the same commits are refused again, no new run" "$(run) $(calls 'cv gate-drop')" "1 0"
+edit docs/roadmap/5.3.md fixed
+check "a fix is sent out -> 3" "$(run)" 3
+answer 4; check "no result in the cloud -> 3" "$(run)" 3
+check "  nothing on main" "$(main_has docs/roadmap/5.3.md)" no
+check "  sent again from the start" "$(run)" 3
+op docs/ROADMAP.md moved; answer 0
+check "main's own roadmap moved since -> checked again, 3" "$(run)" 3
+answer 0; check "  -> 0" "$(run)" 0
+check "  both on main" "$(main_has docs/roadmap/5.3.md) $(git -C "$REMOTE" show main:docs/ROADMAP.md)" "yes moved"
+
+reset; edit docs/roadmap/shrunk2.md s; run > /dev/null
+checked="$(head -1 "$G.gate-commit")"
+low="$(cd "$WT" && git checkout -q --detach "$checked" && echo 0 > scripts/roadmap_section_baseline.txt && git commit -q -am lower && git rev-parse HEAD; git checkout -q planner/roadmap)"
+answer 0; export RESULT="$low"
+check "a baseline the cloud lowered goes with it -> 0" "$(run)" 0; unset RESULT
+check "  on main" "$(git -C "$REMOTE" show main:scripts/roadmap_section_baseline.txt)" 0
 
 echo; echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

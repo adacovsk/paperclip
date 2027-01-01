@@ -55,7 +55,7 @@ left in the week.
 | Edit the roadmap | — | — | — | — | — | ✓ ² | — | — |
 | Edit subsystem `CLAUDE.md` | — | — | — | — | — | ✓ | — | — |
 | Edit `agents/**` specs | — | — | — | — | — | ✓ ³ | — | files a followup |
-| Run cargo | — | — | ✓ | via scripts ⁴ | — | — | ✓ ⁵ | — |
+| Run cargo (never on this box with the cloud lane on) | — | — | ✓ | via scripts ⁴ | — | — | ✓ ⁵ | — |
 | Commit to `task/{id}` | ✓ | ✓ | ✓ | — | merge commit only ⁶ | — | — | — |
 | Push `task/{id}` and open its PR | — | — | ✓ | ✓ (`land.sh`) | ✓ (landing sweep) | — | — | — |
 | Merge a task PR | — | — | — | main-repair only ¹⁰ | — | — | — | — |
@@ -71,7 +71,7 @@ left in the week.
 Only the operator merges task PRs, except a main-repair (¹⁰) and a group that passed (¹¹), which the Dispatcher's scripts merge, and nobody commits to `main` directly.
 
 1. Only to fix errors its own task caused, or anything on `main` for a main-repair task.
-2. The roadmap has exactly one writer, the `planner/roadmap` branch. The target project's guards fail any task branch, or any other `planner/*` branch, that touches it. The Planner merges its own roadmap PR through `planner/publish-roadmap.sh`, which runs every project guard a roadmap diff can break, because the Coordinator promotes from `main` and an unmerged roadmap restocks nothing. The Dispatcher runs the same script on commits a dead Planner run left behind; it writes none itself. This is the only self-merge, and it never extends to a branch carrying code.
+2. The roadmap has exactly one writer, the `planner/roadmap` branch. The target project's guards fail any task branch, or any other `planner/*` branch, that touches it. The Planner merges its own roadmap PR through `planner/publish-roadmap.sh`, which has the cloud run every project guard a roadmap diff can break, because the Coordinator promotes from `main` and an unmerged roadmap restocks nothing. The Dispatcher runs the same script on commits a dead Planner run left behind; it writes none itself. This is the only self-merge, and it never extends to a branch carrying code.
 3. Only through its own `planner/agents` worktree of this repo. The operator merges that PR; the Planner never self-merges it.
 4. The Dispatcher runs no cargo itself. It starts builds through `architect/relaunch-verify.sh` (cloud launches) and lands through `architect/land.sh`, whose push runs the pre-push hook.
 5. Only through `tester/run-nightly.sh`, against its own detached worktree of `origin/main`, under `cargo-sem.sh`. It never builds a task branch.
@@ -79,7 +79,7 @@ Only the operator merges task PRs, except a main-repair (¹⁰) and a group that
 7. Only branches that are already merged, or have no diff against `main`.
 8. Review and Verify subtasks, rebase tasks, one main-repair task when several verifies see the same red `main`, and the cancellation of tasks filed twice.
 9. The Architect has no API access. It escalates by ending its run with `PAPERCLIP-ESCALATE: <reason>`, which the server turns into `blocked`.
-10. A `task/*` PR, draft or ready, whose task is a main-repair (`ci-failure` label, `ci-fix:` title, or `Main-repair:` body line), as soon as it is pushed and GitHub reports it mergeable, through `architect/op-merge.sh`. It does not wait for its verify. A red `main` gates every other merge, and a repair can only cost a `main` that is already red. `op-merge.sh` still runs the checks that need no cargo (no suppression, no deleted file, the landing gate) and reaps the repair's build once it merges. A break the repair missed is found by the next verifies' base-red markers, which file the next repair.
+10. A `task/*` PR, draft or ready, whose task is a main-repair (`ci-failure` label, `ci-fix:` title, or `Main-repair:` body line), as soon as it is pushed and GitHub reports it mergeable, through `architect/op-merge.sh`. It does not wait for its verify. A red `main` gates every other merge, and a repair can only cost a `main` that is already red. `op-merge.sh` still runs the checks that need no cargo (no suppression, no deleted file, the landing gate, in the cloud) and reaps the repair's build once it merges. A break the repair missed is found by the next verifies' base-red markers, which file the next repair.
 11. An `op/group-<n>` PR, through `architect/op-merge.sh`, once its one build passed. Every PR in it was reviewed on its own, and the group holds fixes its build made, which no one reviewed. See *PRs are built in groups* for what stops it. `GROUP_AUTO_MERGE=0` on the Dispatcher leaves every group to the operator.
 
 ## Task lifecycle
@@ -93,7 +93,7 @@ backlog, unassigned                     ← Planner files it from the roadmap's 
       branch pushed, draft PR opened         ← Dispatcher (publish-draft.sh), so the diff is readable from here on
       Review subtask (in_review, Reviewer)   ← Dispatcher
         → done                               ← Reviewer
-      Verify subtask (in_review, Architect)  ← Dispatcher, for needs-build work or data changes
+      Verify subtask (in_review, Architect)  ← Dispatcher, for all work; data-only with nothing cargo reads gets the checks and no build
         → build: cloud lane, or local chain under cargo-sem.sh
         → {parent}.exit sentinel → sentinel-callback.sh wakes the Dispatcher
         → green: land.sh in the background, or the Architect's Landing block, or the Coordinator's landing sweep
@@ -202,6 +202,17 @@ It wakes the Architect once per sentinel for anything else.
   The Architect's `maxConcurrentRuns` is deliberately higher than the slot count,
   so model work (reading errors, fixing, committing) overlaps the builds. To add
   build parallelism, raise the slots, not the run count.
+- **Nothing is built or checked on this box while the cloud lane is on**, except the
+  Tester's nightly. Every check is a cloud run, and a merge waits for its verdict:
+  - a task, or a group: `cloud-verify.sh offload`. A `data-only` task whose diff holds
+    nothing cargo reads (`reads-cargo.sh`) gets the project's checks alone, on retries too
+  - a head synced at landing: the same, gate only
+  - a main-repair before it merges, and the Planner's roadmap commits:
+    `cloud-verify.sh gate <name> <sha>`, which answers green, red, out or not checked. Only
+    green merges
+  - Workers run no guard and no test. The cloud run starts with them
+  `cargo-sem.sh` refuses while `ARCHITECT_CLOUD_LANE=1`. The nightly stays because it runs
+  when nobody uses the machine, and because its speed check compares builds on one box.
 - **Detached, never waited on.** Builds run detached and write a sentinel when they
   finish. No model run polls a build.
 - **The cloud lane** is on when `ARCHITECT_CLOUD_LANE=1` is set on the Architect.

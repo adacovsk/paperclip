@@ -150,7 +150,8 @@ trap 'echo "KILLED: took a signal before every stage reported" >> "$STATE/log"; 
 
 . "$HOME/.cargo/env" 2>/dev/null || true
 export PATH="$HOME/.local/bin:$PATH"
-unset CARGO_TARGET_DIR
+# ARCHITECT_CLOUD_LANE makes cargo-sem.sh refuse: this is the one build that stays here.
+unset CARGO_TARGET_DIR ARCHITECT_CLOUD_LANE
 command -v cargo >/dev/null && command -v cargo-llvm-cov >/dev/null \
   && command -v pixi >/dev/null && command -v sccache >/dev/null \
   || { echo "ENV BROKEN: cargo/cargo-llvm-cov/pixi/sccache not on PATH" >> "$STATE/log"; finish 96; exit 96; }

@@ -194,6 +194,13 @@ check "  no PR" "$(called pr-create)" 0
 green; gated PASS 1; check "a gate PASS with no green verify.sh -> 1" "$(run)" 1
 green; gated; newhead; check "a commit after the gate ran -> 1" "$(run)" 1
 
+echo "a data-only task's run without cargo says so"
+newhead; green; : > "$S/T-1.cloud.nocargo"; : > "$S/T-1.no-cargo"
+check "lands -> 0" "$(run)" 0
+check "  the status claims no cargo" "$(grep -c '^status nocargo' "$CALLS") $(grep -c '^status cargo' "$CALLS")" "1 0"
+check "  nor does the body" "$(grep -c -e '- no cargo:' "$S/T-1.pr-body.md")" 1
+check "  the task stays marked for its next run" "$([ -e "$S/T-1.no-cargo" ] && echo yes)" yes
+
 echo "an op branch keeps its hand-written body and is marked ready"
 OPWT="$DIR/op-wt"
 git -C "$PAPERCLIP_PROJECT" worktree add -q -b op/thing "$OPWT" origin/main

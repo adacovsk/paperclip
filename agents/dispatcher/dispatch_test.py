@@ -1155,6 +1155,43 @@ class StartPublish(unittest.TestCase):
             dispatch.start_publish(mock.Mock(dry_run=False), {"identifier": "AA-1"})
         popen.assert_not_called()
 
+class ChecksWithoutCargo(unittest.TestCase):
+    """A data-only task with nothing cargo reads is checked in the cloud, and only there."""
+
+    HANDOFF = dispatch.Decision("handoff", dispatch.CHECKS_ONLY)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.verify = Path(tmp.name) / "verify"
+        patch = mock.patch.object(dispatch, "VERIFY_DIR", self.verify)
+        patch.start(); self.addCleanup(patch.stop)
+
+    def lane(self, value):
+        return mock.patch.dict(os.environ, {"ARCHITECT_CLOUD_LANE": value})
+
+    def test_it_gets_a_verify_with_the_lane_on(self):
+        with self.lane("1"):
+            self.assertEqual(dispatch.checks_in_cloud(self.HANDOFF).kind, "verify")
+
+    def test_it_is_never_a_local_build(self):
+        with self.lane("0"):
+            self.assertEqual(dispatch.checks_in_cloud(self.HANDOFF).kind, "handoff")
+
+    def test_other_handoffs_are_left_alone(self):
+        other = dispatch.Decision("handoff", "chain task")
+        with self.lane("1"):
+            self.assertIs(dispatch.checks_in_cloud(other), other)
+
+    def test_only_a_data_only_task_is_marked(self):
+        api = mock.Mock(dry_run=False)
+        for ident, label in (("AA-1", "data-only"), ("AA-2", "needs-build")):
+            dispatch.mark_no_cargo(api, {"identifier": ident, "labels": [{"id": "l", "name": label}]})
+        dispatch.mark_no_cargo(api, {"identifier": "AA-3", "labels": []})
+        dispatch.mark_no_cargo(api, None)
+        self.assertEqual([p.name for p in self.verify.iterdir()], ["AA-1.no-cargo"])
+
+
 class PublishRoadmap(unittest.TestCase):
     """Roadmap commits a dead Planner run left behind reach main without a model."""
 
@@ -1252,6 +1289,27 @@ class PublishRoadmap(unittest.TestCase):
         self.finish(1, "publish-roadmap: refused: still conflicts")
         self.sweep(later=7200)
         self.assertEqual(self.api.write.call_count, 1)
+
+    def test_the_clouds_answer_is_acted_on_at_once_and_once(self):
+        self.commit(self.wt, "prune")
+        self.sweep()
+        self.finish(3, "publish-roadmap: not published, try again: the checks of abc were sent to the cloud")
+        self.sweep()
+        self.assertEqual(self.start.call_count, 1)
+        (self.verify / "gate-roadmap.exit").write_text("0\n")
+        self.sweep()
+        self.assertEqual(self.start.call_count, 2)
+        self.finish(3, "publish-roadmap: not published, try again: push failed")
+        self.sweep()
+        self.assertEqual(self.start.call_count, 2)
+        self.sweep(later=dispatch.PUBLISH_PAUSE + 1)
+        self.assertEqual(self.start.call_count, 3)
+
+    def test_nothing_starts_while_the_cloud_checks_are_out(self):
+        self.commit(self.wt, "prune")
+        with mock.patch.object(dispatch, "watcher_alive", side_effect=lambda key: key == "gate-roadmap"):
+            self.sweep()
+        self.start.assert_not_called()
 
     def test_an_outage_is_tried_again_after_a_pause_and_files_nothing(self):
         self.commit(self.wt, "prune")
