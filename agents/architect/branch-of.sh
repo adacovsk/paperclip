@@ -28,6 +28,11 @@ branch_key() {
   esac
 }
 
+# A group of PRs built together (group_prs.py). Its commits merge its members' heads,
+# and a rebase would rewrite them and leave every member's PR open after the merge. So
+# no caller may resolve a group's conflict: it is taken apart and grouped again.
+is_group() { [[ "$1" =~ ^op-group-[0-9]+$ ]]; }
+
 # Prints the worktree path, or nothing when no worktree has the branch.
 key_worktree() {
   local branch

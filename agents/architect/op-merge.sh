@@ -27,6 +27,10 @@
 #                                       lane refuses the build
 # It never resolves a conflict and never runs cargo itself.
 #
+# GROUPS. `op/group-<n>` is a merge of several PRs, built once (group_prs.py), and
+# merging it merges them all. It merges only while each of them is still open at the
+# head that was built. A PR whose build is a group's is merged by merging the group.
+#
 # MAIN-REPAIRS MERGE BEFORE THEIR VERIFY. A PR whose title is `ci-fix:` or whose
 # body carries a `Main-repair:` line exists to make a red `main` green, and that
 # red gates every other verify and merge in the repo. Waiting for its own green
@@ -57,7 +61,7 @@
 #         ARCHITECT_CLOUD_LANE (default 1 here: the operator asked for a build;
 #         unset or 0 builds locally),
 #         OP_MERGE_GH / OP_MERGE_LAND / OP_MERGE_RELAUNCH / OP_MERGE_CENSUS /
-#         OP_MERGE_GATE / OP_MERGE_BODY / OP_MERGE_BODY_CHECK / OP_MERGE_REAP (test seams).
+#         OP_MERGE_GROUPS / OP_MERGE_GATE / OP_MERGE_BODY / OP_MERGE_BODY_CHECK / OP_MERGE_REAP (test seams).
 set -uo pipefail
 
 [ "$#" -ge 1 ] || { echo "usage: ${0##*/} <pr>..." >&2; exit 2; }
@@ -66,6 +70,7 @@ GH="${OP_MERGE_GH:-gh}"
 LAND="${OP_MERGE_LAND:-$HERE/land.sh}"
 RELAUNCH="${OP_MERGE_RELAUNCH:-$HERE/relaunch-verify.sh}"
 CENSUS="${OP_MERGE_CENSUS:-$HERE/verify-census.sh}"
+GROUPS_PY="${OP_MERGE_GROUPS:-$HERE/group_prs.py}"
 REAP="${OP_MERGE_REAP:-$HERE/reap-verify.sh}"
 PROJECT="${PAPERCLIP_PROJECT:?set PAPERCLIP_PROJECT}"
 S="${XDG_CACHE_HOME:-$HOME/.cache}/paperclip-verify"
@@ -163,6 +168,13 @@ one() {
   task="$(branch_key "$branch")"
   [ -n "$task" ] || { say "head $branch is neither task/* nor op/*; this gate covers those only"; return 1; }
 
+  if is_group "$task"; then
+    out="$("$GROUPS_PY" check "$task" 2>&1)" || { say "not merged: ${out##*$'\n'}"; return 1; }
+    if [ "$draft" = true ]; then say "the group's build has not passed yet"; return 3; fi
+  elif [ -e "$S/$task.grouped" ]; then
+    say "its build is $(cat "$S/$task.grouped")'s; merge that group's PR"; return 3
+  fi
+
   if [ "$(verify_state "$sha")" = success ]; then
     # A draft is marked ready by land.sh, after the landing gate and with the
     # real body; GitHub refuses to merge one. Green and still a draft means that
@@ -182,6 +194,7 @@ one() {
     esac
     # Green, but main moved against it since: falls through to a fresh build.
   fi
+  if is_group "$task"; then say "the group is not green and mergeable; group_prs.py builds it again"; return 3; fi
   [ -z "$landed" ] || { say "landed, but ${sha:0:9} still has no green $CONTEXT"; return 1; }
 
   case "$branch" in task/*)

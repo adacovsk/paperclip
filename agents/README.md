@@ -153,6 +153,21 @@ and base, the machine, and what the Dispatcher did with it. The sentinel file is
 still what the pipeline routes on; the record is the same facts readable from the
 task page and from another machine.
 
+**PRs are built in groups.** With the cloud lane on, a finished PR waits up to 45 minutes
+to be built with others. `architect/group_prs.py`, started by every Dispatcher sweep, <!-- privacy-ok: the pipeline's own scripts, not project source -->
+merges up to eight that share no file onto one `op/group-<n>` branch, opens a PR for it,
+and builds that once:
+
+- green: `land.sh` marks the group's PR ready. The operator merges it with
+  `architect/op-merge.sh <pr>`, which merges every PR in it. To leave one out, close it:
+  the group is taken apart and the rest are grouped again
+- red: each half is built, down to the PR that fails, which is then built alone and
+  handled as any red build. Both halves failing at one location means `main` is broken
+- a PR in a group is built, landed and judged by nothing else (`{parent}.grouped`)
+
+`group_prs.py status` lists the groups. <!-- privacy-ok: the pipeline's own scripts, not project source --> A main-repair, a dependency bump and a
+`Priority-verify:` task are built alone at once.
+
 **The Dispatcher acts on these without a model:**
 
 - it relaunches a first `99` or `75`

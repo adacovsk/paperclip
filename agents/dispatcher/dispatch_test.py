@@ -2632,3 +2632,109 @@ class StrandedTodoTest(unittest.TestCase):
                   self.todo(3600, assigneeAgentId="worker")]
         self.assertEqual(len(dispatch.stranded_todos(issues, self.NOW, 600, frozenset({"disp"}))), 1)
         self.assertEqual(dispatch.stranded_todos(issues, self.NOW, 600), [])
+
+
+class Groups(unittest.TestCase):
+    """With the cloud lane on, what the Dispatcher leaves to group_prs.py."""
+
+    tearDown, verify = DispatcherLaunch.tearDown, DispatcherLaunch.verify
+
+    def setUp(self):
+        DispatcherLaunch.setUp(self)
+        lane = mock.patch.dict(os.environ, {"ARCHITECT_CLOUD_LANE": "1"})
+        lane.start()
+        self.addCleanup(lane.stop)
+        self.landed = []
+        landing = mock.patch.object(dispatch, "start_landing", lambda api, verify, parent: self.landed.append(parent["identifier"]))
+        landing.start()
+        self.addCleanup(landing.stop)
+
+    PARENT = {"identifier": "T-1", "title": "Add a feat", "labels": [], "description": ""}
+    PR = {"number": 7, "title": "Add a feat", "headRefName": "task/T-1", "headRefOid": "h", "baseRefName": "main"}
+
+    def mark(self, kind, text=""):
+        (dispatch.VERIFY_DIR / f"T-1.{kind}").write_text(text)
+
+    def route(self, owner="disp"):
+        api = SweepApi(owner=owner, issues=[self.verify(owner)], parent=self.PARENT)
+        dispatch.route_sentinels(api, self.agents, Path(self.tmp.name))
+        return api
+
+    def found(self, verify=None, parent=None, pr=None):
+        api = SweepApi(owner="disp", issues=[{**self.verify(), **(verify or {})}], parent={**self.PARENT, **(parent or {})})
+        return [c["pr"] for c in dispatch.group_candidates(api, self.agents, [{**self.PR, **(pr or {})}])]
+
+    def test_a_first_build_waits_for_a_group_and_no_model_is_woken_for_it(self):
+        self.assertTrue(dispatch.launch_verify(SweepApi(), self.agents, self.verify(), self.PARENT))
+        self.assertEqual(self.launches, [])
+        self.assertTrue((dispatch.VERIFY_DIR / "T-1.group-wait").exists())
+        self.assertEqual(self.route().writes, [])
+
+    def test_a_build_handed_back_is_launched_alone(self):
+        self.mark("group-solo", "h")
+        self.route()
+        self.assertEqual(self.launches, [("T-1", "launch", False)])
+
+    def test_a_main_repair_and_a_priority_verify_do_not_wait(self):
+        for extra in ({"title": "ci-fix: main is red"}, {"description": "Priority-verify: blocks the rest"}):
+            dispatch.launch_verify(SweepApi(), self.agents, self.verify(), {**self.PARENT, **extra})
+            self.assertEqual(self.found(parent=extra), [])
+        self.assertEqual(len(self.launches), 2)
+
+    def test_a_grouped_tasks_old_result_is_left_alone(self):
+        self.mark("grouped", "op-group-1")
+        for code in ("0", "1"):
+            self.mark("exit", code)
+            self.assertEqual(self.route().writes, [])
+        self.assertEqual(self.landed, [])
+
+    def test_a_green_result_waiting_for_a_group_is_not_landed_alone(self):
+        self.mark("exit", "0")
+        self.mark("cloud.verdict", "result: PASS\n")
+        self.mark("group-wait")
+        self.route()
+        self.assertEqual(self.landed, [])
+        (dispatch.VERIFY_DIR / "T-1.group-wait").unlink()
+        self.route()
+        self.assertEqual(self.landed, ["T-1"])
+
+    def test_candidates_are_finished_prs_no_build_is_out_for(self):
+        self.assertEqual(self.found(), [7])
+        self.assertEqual(self.found(verify={"assigneeAgentId": "arch"}), [7])
+        self.assertEqual(self.found(verify={"hold": {"kind": "operator"}}), [])
+        self.assertEqual(self.found(verify={"activeRun": {"id": "r"}}), [])
+        self.assertEqual(self.found(verify={"title": "Verify: dependency bump x"}), [])
+        self.assertEqual(self.found(pr={"baseRefName": "task/T-0"}), [])
+        self.mark("cloud.launched", "1")
+        self.assertEqual(self.found(), [])  # its VM may have published: the resume reads that
+        self.mark("exit", "0")
+        self.assertEqual(self.found(), [7])
+        self.mark("exit", "1")
+        self.assertEqual(self.found(), [])
+        self.mark("exit", "0")
+        with mock.patch.object(dispatch, "watcher_alive", return_value=True):
+            self.assertEqual(self.found(), [])
+
+    def test_the_step_runs_detached_one_at_a_time_and_is_reported(self):
+        api = SweepApi(owner="disp", issues=[self.verify()], parent=self.PARENT)
+        pid, out, rc = dispatch.group_step_files()
+        started = []
+        with mock.patch.object(dispatch, "start_detached", lambda cmd, *a: started.append(cmd) or SimpleNamespace(pid=os.getpid())), \
+                mock.patch.object(dispatch, "landing_alive", return_value=True):
+            dispatch.group_prs(api, self.agents, [self.PR])
+            dispatch.group_prs(api, self.agents, [self.PR])
+            self.assertEqual(len(started), 1)
+            out.write_text("group   op-group-1: launched\n")
+            rc.write_text("0\n")
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                dispatch.group_prs(api, self.agents, [self.PR])
+        self.assertIn("op-group-1: launched", said.getvalue())
+        self.assertEqual(len(started), 2)
+        self.assertEqual([c["task"] for c in json.loads((dispatch.VERIFY_DIR / ".group-candidates.json").read_text())], ["T-1"])
+
+    def test_nothing_is_grouped_with_the_lane_off(self):
+        os.environ.pop("ARCHITECT_CLOUD_LANE")
+        with mock.patch.object(dispatch, "start_detached") as start:
+            dispatch.group_prs(SweepApi(), self.agents, [self.PR])
+        start.assert_not_called()
+        self.assertFalse(dispatch.waits_for_group(self.PARENT))
