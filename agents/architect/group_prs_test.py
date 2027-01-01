@@ -27,7 +27,7 @@ import json, os, subprocess, sys
 stub = os.environ["STUB"]; path = stub + "/prs.json"
 prs = json.load(open(path)); a = sys.argv[1:]
 def sha(b): return subprocess.run(["git", "-C", stub + "/origin.git", "rev-parse", "refs/heads/" + b], capture_output=True, text=True).stdout.strip()
-def row(n): p = prs[n]; return {"number": int(n), "state": p["state"], "headRefOid": p.get("sha") or sha(p["head"]), "mergeable": p.get("mergeable", "MERGEABLE")}
+def row(n): p = prs[n]; return {"number": int(n), "state": p["state"], "headRefOid": p.get("sha") or sha(p["head"]), "mergeable": p.get("mergeable", "MERGEABLE"), "isDraft": p.get("draft", False)}
 if a[1] == "list": print(json.dumps([row(n) for n in prs if prs[n]["state"] == "OPEN"]))
 elif a[1] == "view": print(json.dumps(row(a[2])))
 elif a[1] == "create":
@@ -57,16 +57,21 @@ class Group(unittest.TestCase):
                               'rm -f $S/$1.exit; [ ! -e $STUB/relaunch.rc ] || exit 1; rm -f $S/$1.base-red; '
                               'git -C $PAPERCLIP_PROJECT merge-base origin/main $(git -C $STUB/wt/$1 rev-parse HEAD) > $S/$1.base')
         self.stub("land", 'echo "land $*" >> $STUB/calls; cat $STUB/land.says 2>/dev/null; exit $(cat $STUB/land.rc 2>/dev/null || echo 0)')
+        self.stub("merge", 'echo "merge $*" >> $STUB/calls; rc=$(head -1 $STUB/merge.rc 2>/dev/null || echo 0); '
+                           'sed -i 1d $STUB/merge.rc 2>/dev/null; [ "$rc" = 0 ] || { echo "op-merge #$1: not yet"; exit $rc; }; '
+                           'cd $PAPERCLIP_PROJECT; git fetch -q origin; git checkout -q --detach origin/main; '
+                           'git merge -q --no-edit "origin/op/group-$(($(cat $STUB/group_of_$1)))" >&2; git push -q origin HEAD:main')
         self.stub("other", 'echo "$(basename $0) $*" >> $STUB/calls')
         self.stub("fresh", "exit 0")
         os.chmod(self.dir / "gh", 0o755)
         env = {"PAPERCLIP_PROJECT": str(self.proj), "STUB": str(self.dir), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t", "GROUP_GH": str(self.dir / "gh"),
-               "GROUP_RELAUNCH": str(self.dir / "relaunch"), "GROUP_LAND": str(self.dir / "land"),
+               "GROUP_RELAUNCH": str(self.dir / "relaunch"), "GROUP_LAND": str(self.dir / "land"), "GROUP_MERGE": str(self.dir / "merge"),
                "GROUP_CV": str(self.dir / "other"), "GROUP_REAP": str(self.dir / "other"),
                "GROUP_FRESHNESS": str(self.dir / "fresh")}
         for patch in (mock.patch.dict(os.environ, env), mock.patch.object(groups, "STATE", self.state),
-                      mock.patch.object(groups, "WORKTREES", self.dir / "wt"), mock.patch.object(groups, "WAIT_S", 0)):
+                      mock.patch.object(groups, "WORKTREES", self.dir / "wt"), mock.patch.object(groups, "WAIT_S", 0),
+                      mock.patch.object(groups, "MERGE_PAUSE_S", 0)):
             patch.start()
             self.addCleanup(patch.stop)
         self.sh("git", "init", "-q", "--bare", "-b", "main", str(self.origin), cwd=self.dir)
@@ -275,7 +280,7 @@ class Tending(Group):
             self.task(n)
         self.step(1, 2, 3, 4)  # op-group-1, PR #5
 
-    def test_a_green_build_lands_and_waits_for_the_operator(self):
+    def test_a_green_build_lands_once(self):
         self.result(1, 0)
         self.assertEqual(self.step(), [[1, 2, 3, 4]])
         self.assertIn("land op-group-1 op-group-1 Group 1: 4 PRs, built together", self.calls())
@@ -540,6 +545,100 @@ class Tending(Group):
     def test_check_passes_only_an_unchanged_group(self):
         self.assertEqual(groups.check("op-group-1"), 0)
         self.assertEqual(groups.check("op-group-9"), 1)
+
+
+class Merging(Group):
+    """Two groups, #5 (T-1, T-2) and #6 (T-3, T-4). The stub says `main`'s advance reaches neither."""
+
+    def setUp(self):
+        super().setUp()
+        for n in (1, 2, 3, 4):
+            self.task(n)
+        with mock.patch.object(groups, "SIZE", 2):
+            self.step(1, 2, 3, 4)
+        for n, pr in ((1, 5), (2, 6)):
+            (self.dir / f"group_of_{pr}").write_text(str(n))
+        self.stub("fresh", "exit 1")
+
+    def merges(self):
+        return [c for c in self.calls() if c.startswith("merge")]
+
+    def passed(self, *groups_, members=(1, 2, 3, 4)):
+        for n in groups_:
+            self.result(n, 0)
+        return self.step(*members)
+
+    def on_main(self, *tasks):
+        self.sh("git", "fetch", "-q", "origin")
+        return [groups.contains(f"refs/heads/task/T-{n}", "origin/main") for n in tasks]
+
+    def test_a_group_that_passes_is_merged_in_the_same_step(self):
+        self.passed(1)
+        self.assertEqual(self.merges(), ["merge 5"])
+        self.assertEqual(self.on_main(1, 2, 3), [True, True, False])
+        # Its members still read as open in this step's list, and are not grouped again.
+        self.assertEqual([len(g["members"]) for g in groups.load()["groups"]], [2, 2])
+
+    def test_two_that_pass_together_both_merge_on_the_newest_main(self):
+        self.passed(1, 2)
+        self.assertEqual(self.merges(), ["merge 5", "merge 6"])
+        self.assertEqual(self.on_main(1, 2, 3, 4), [True] * 4)
+
+    def test_main_moving_into_a_passed_group_builds_it_again(self):
+        self.commit("main", {"base.rs": "moved\n"})
+        self.stub("fresh", "exit 0")
+        for _ in range(groups.TRIES):
+            self.passed(1)
+            self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+            self.assertIn("main", self.holds(1))
+            self.commit("main", {"base.rs": f"moved {time.time()}\n"})
+        self.passed(1)
+        self.passed(1)
+        self.assertEqual(self.merges(), [])
+        self.assertEqual([c for c in self.prs()["5"]["comments"] if "Not merged by itself" in c],
+                         self.prs()["5"]["comments"][-1:])
+
+    def test_a_landing_that_stopped_checking_main_is_left_to_a_person(self):
+        (self.dir / "land.says").write_text("land op-group-1: FRESHNESS CAP HIT: landing\nland op-group-1: PR confirmed\n")
+        self.passed(1)
+        self.step(1, 2, 3, 4)
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(groups.load()["groups"][0]["status"], "ready")
+        self.assertIn("op-merge.sh 5", self.prs()["5"]["comments"][-1])
+
+    def test_a_held_member_a_red_main_and_a_draft_each_hold_it(self):
+        self.passed(1, members=(1, 3, 4))
+        self.assertIn("not merged while #2", self.out)
+        (self.state / ".main-red").write_text("x")
+        self.step(1, 2, 3, 4)
+        (self.state / ".main-red").unlink()
+        self.prs({**self.prs(), "5": {**self.prs()["5"], "draft": True}})
+        self.step(1, 2, 3, 4)
+        self.assertEqual(self.merges(), [])
+        self.prs({**self.prs(), "5": {**self.prs()["5"], "draft": False}})
+        self.step(1, 2, 3, 4)
+        self.assertEqual(self.merges(), ["merge 5"])
+
+    def test_a_member_with_new_commits_is_not_merged_over(self):
+        self.commit("task/T-1", {"more.rs": "m\n"})
+        self.passed(1)
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+
+    def test_github_not_ready_is_asked_again_and_a_refusal_is_not(self):
+        (self.dir / "merge.rc").write_text("3\n3\n")
+        self.passed(1)
+        self.assertEqual(self.merges(), ["merge 5"] * 3)
+        (self.dir / "merge.rc").write_text("1\n")
+        self.passed(2)
+        self.assertEqual(self.merges()[3:].count("merge 6"), 1)
+
+    def test_it_can_be_switched_off(self):
+        with mock.patch.object(groups, "AUTO_MERGE", False):
+            self.passed(1)
+            self.step(1, 2, 3, 4)
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(groups.load()["groups"][0]["status"], "ready")
 
 
 if __name__ == "__main__":
