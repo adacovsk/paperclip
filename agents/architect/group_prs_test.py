@@ -35,6 +35,9 @@ elif a[1] == "create":
     n = str(max(map(int, prs)) + 1)
     prs[n] = {"state": "OPEN", "head": a[a.index("--head") + 1], "body": a[a.index("--body") + 1]}
     print("https://x/pull/" + n)
+elif a[1] == "edit": prs[a[2]].update(title=a[a.index("--title") + 1], body=a[a.index("--body") + 1])
+elif a[1] == "ready": prs[a[2]]["draft"] = "--undo" in a
+elif a[1] == "comment": prs[a[2]].setdefault("comments", []).append(a[a.index("--body") + 1])
 elif a[1] == "close": prs[a[2]].update(state="CLOSED", sha=sha(prs[a[2]]["head"]), said=a[a.index("--comment") + 1])
 json.dump(prs, open(path, "w"))
 '''
@@ -49,7 +52,10 @@ class Group(unittest.TestCase):
         self.state = self.dir / "cache" / "paperclip-verify"
         self.state.mkdir(parents=True)
         (self.dir / "gh").write_text(GH)
-        self.stub("relaunch", 'echo "relaunch $*" >> $STUB/calls; exit $(cat $STUB/relaunch.rc 2>/dev/null || echo 0)')
+        # As the real one: the last result goes, and the base it builds on is recorded.
+        self.stub("relaunch", 'echo "relaunch $*${CLOUD_VERIFY_WIDE:+ wide}" >> $STUB/calls; S=$STUB/cache/paperclip-verify; '
+                              'rm -f $S/$1.exit; [ ! -e $STUB/relaunch.rc ] || exit 1; rm -f $S/$1.base-red; '
+                              'git -C $PAPERCLIP_PROJECT merge-base origin/main $(git -C $STUB/wt/$1 rev-parse HEAD) > $S/$1.base')
         self.stub("land", 'echo "land $*" >> $STUB/calls; cat $STUB/land.says 2>/dev/null; exit $(cat $STUB/land.rc 2>/dev/null || echo 0)')
         self.stub("other", 'echo "$(basename $0) $*" >> $STUB/calls')
         self.stub("fresh", "exit 0")
@@ -123,6 +129,18 @@ class Group(unittest.TestCase):
 
     def marked(self, kind):
         return sorted(p.name.split(".")[0] for p in self.state.glob(f"*.{kind}"))
+
+    def holds(self, n):
+        """Which of the commits that `task/T-*` and `main` are at now `op/group-<n>` has on origin."""
+        self.sh("git", "fetch", "-q", "origin")
+        refs = self.sh("git", "for-each-ref", "--format=%(refname:short)", f"--merged=origin/op/group-{n}", "refs/remotes/origin")
+        return sorted(r.removeprefix("origin/").removeprefix("task/") for r in refs.split() if "/task/" in r or r == "origin/main")
+
+    def blame(self, *numbers):
+        """Two groups red at one place, so both wait for `main`."""
+        for n in numbers:
+            self.result(n, 1, ["src/main_broke.rs:7"])
+        return self.step()
 
     def calls(self):
         path = self.dir / "calls"
@@ -213,16 +231,33 @@ class Forming(Group):
         self.sh("git", "merge-base", "--is-ancestor", fix, "op/group-1")
         self.assertEqual(self.step(1, 2), [[1, 2]])
 
-    def test_a_group_that_cannot_launch_leaves_nothing_behind(self):
+    def test_a_group_whose_pr_cannot_be_opened_leaves_nothing_behind(self):
         self.task(1)
         self.task(2)
-        for broken in ("relaunch.rc", "no-create"):
-            (self.dir / broken).write_text("1\n")
-            self.assertEqual(self.step(1, 2), [])
-            self.assertEqual(self.marked("grouped"), [])
-            self.assertNotIn("op/group", self.sh("git", "branch", "-a") + self.sh("git", "worktree", "list"))
-            self.assertEqual([p["state"] for n, p in self.prs().items() if int(n) > 2 and p["state"] == "OPEN"], [])
-            (self.dir / broken).unlink()
+        (self.dir / "no-create").write_text("1\n")
+        self.assertEqual(self.step(1, 2), [])
+        self.assertEqual(self.marked("grouped"), [])
+        self.assertNotIn("op/group", self.sh("git", "branch", "-a") + self.sh("git", "worktree", "list"))
+
+    def test_a_group_that_cannot_be_sent_keeps_its_pr_and_is_sent_again(self):
+        self.task(1)
+        self.task(2)
+        (self.dir / "relaunch.rc").write_text("1\n")
+        self.assertEqual(self.step(1, 2), [[1, 2]])
+        self.assertEqual(groups.load()["groups"][0]["status"], "unsent")
+        (self.dir / "relaunch.rc").unlink()
+        self.step(1, 2)
+        self.assertEqual(groups.load()["groups"][0]["status"], "building")
+        self.assertEqual(self.prs()["3"]["state"], "OPEN")
+
+    def test_a_group_that_can_never_be_sent_lets_its_members_go(self):
+        self.task(1)
+        self.task(2)
+        (self.dir / "relaunch.rc").write_text("1\n")
+        self.step(1, 2)
+        with mock.patch.object(groups, "GIVE_UP_S", -1):
+            self.assertEqual(self.step(), [])
+        self.assertEqual(self.marked("grouped"), [])
 
     def test_no_group_leaves_while_main_is_red(self):
         self.task(1)
@@ -255,86 +290,252 @@ class Tending(Group):
         self.assertNotIn("op/group-1", self.sh("git", "branch") + self.sh("git", "worktree", "list")
                          + self.sh("git", "-C", str(self.origin), "branch"))
 
-    def test_a_red_group_is_built_as_two_halves(self):
-        self.result(1, 1, ["src/a.rs:1"])
-        self.assertEqual(self.step(), [[1, 2], [3, 4]])
-        self.assertEqual(self.prs()["5"]["state"], "CLOSED")
+    def red(self, n, errors, times=1):
+        """`n` comes back red that many times, each with the same errors."""
+        for _ in range(times):
+            self.result(n, 1, errors)
+            left = self.step()
+        return left
 
-    def test_the_bad_pr_ends_up_alone_and_the_rest_carry_on(self):
-        self.result(1, 1, ["src/a.rs:1"])
-        self.step()
-        self.result(2, 0)
-        self.result(3, 1, ["src/a.rs:1"])
-        self.assertEqual(self.step(), [[1, 2]])
+    def test_a_red_group_keeps_its_pr_and_goes_back_to_be_fixed(self):
+        self.assertEqual(self.red(1, ["src/a.rs:1"]), [[1, 2, 3, 4]])
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry wide")
+        self.assertEqual(self.prs()["5"]["state"], "OPEN")
+        self.assertEqual(self.marked("grouped"), ["T-1", "T-2", "T-3", "T-4"])
+
+    def test_a_group_fixed_in_its_branch_lands_with_every_member(self):
+        self.red(1, ["src/a.rs:1"])
+        fix = self.commit_in_group("fix.rs")
+        self.result(1, 0)
+        self.assertEqual(self.step(), [[1, 2, 3, 4]])
+        self.assertEqual(groups.load()["groups"][0]["status"], "ready")
+        self.assertEqual(groups.load()["groups"][0]["fixes"], 0)
+        self.assertEqual(self.sh("git", "rev-parse", "op/group-1"), fix)
+
+    def commit_in_group(self, name, push=False):
+        worktree = self.dir / "wt" / "op-group-1"
+        (worktree / name).write_text("fix\n")
+        self.sh("git", "add", name, cwd=worktree)
+        self.sh("git", "commit", "-qm", "fix", cwd=worktree)
+        sha = self.sh("git", "rev-parse", "HEAD", cwd=worktree)
+        if push:  # from another clone: the worktree here does not have it
+            self.sh("git", "push", "-q", "origin", "op/group-1", cwd=worktree)
+            self.sh("git", "reset", "-q", "--hard", "HEAD~1", cwd=worktree)
+        return sha
+
+    def test_the_pr_that_stays_red_leaves_and_the_rest_keep_the_group(self):
+        self.assertEqual(self.red(1, ["f3.rs:1"], times=groups.TRIES), [[1, 2, 3, 4]])
+        self.assertEqual(self.red(1, ["f3.rs:1", "src/other.rs:4"]), [[1, 2, 4]])
+        self.assertEqual(self.marked("group-solo"), ["T-3"])
+        self.assertEqual(self.marked("grouped"), ["T-1", "T-2", "T-4"])
+        pr = self.prs()["5"]
+        self.assertEqual((pr["state"], pr["title"]), ("OPEN", "Group 1: 3 PRs, built together"))
+        self.assertNotIn("#3", pr["body"])
+        self.assertIn("#3 is left out", pr["comments"][-1])
+        # Its commits are out of the history too, or GitHub would mark its PR merged.
+        self.assertEqual(self.holds(1), ["T-1", "T-2", "T-4", "main"])
+
+    def test_a_group_red_in_no_one_pr_is_halved_and_keeps_its_pr(self):
+        self.red(1, ["src/a.rs:1"], times=groups.TRIES)
+        self.assertEqual(self.red(1, ["src/a.rs:1"]), [[1, 2], [3, 4]])
+        self.assertEqual([self.prs()[n]["state"] for n in ("5", "6")], ["OPEN", "OPEN"])
+        self.assertEqual((self.holds(1), self.holds(2)), (["T-1", "T-2", "main"], ["T-3", "T-4", "main"]))
+
+    def test_a_group_of_two_red_in_neither_ends(self):
+        self.red(1, ["src/a.rs:1"], times=groups.TRIES + 1)
+        self.assertEqual(self.red(2, ["src/b.rs:1"], times=groups.TRIES + 1), [[1, 2]])
         self.assertEqual(self.marked("group-solo"), ["T-3", "T-4"])
+        self.assertEqual(self.prs()["6"]["state"], "CLOSED")
 
-    def test_both_halves_failing_at_one_place_blames_main(self):
-        self.result(1, 1, ["src/a.rs:1"])
-        self.step()
-        self.result(2, 1, ["src/a.rs:1", "src/b.rs:2"])
-        self.result(3, 1, ["src/a.rs:1"])
-        self.assertEqual(self.step(1, 2, 3, 4), [])
-        self.assertIn("main is broken", self.out)
-        # No group until main moves, and a docs change is no repair.
-        self.commit("main", {"docs/a.md": "b\n"})
+    def test_two_groups_failing_at_one_place_wait_for_main(self):
         self.task(6)
         self.task(7)
-        self.assertEqual(self.step(6, 7), [])
+        self.assertEqual(self.step(6, 7), [[1, 2, 3, 4], [6, 7]])
+        built_on = self.sh("git", "rev-parse", "origin/main")
+        sent = len(self.calls())
+        self.red(1, ["src/main_broke.rs:7"])  # one alone says nothing about main
+        self.assertEqual(self.blame(1, 2), [[1, 2, 3, 4], [6, 7]])
+        self.assertEqual(self.marked("base-red"), ["op-group-1", "op-group-2"])
+        self.assertEqual((self.state / "op-group-2.base-red").read_text().splitlines(),
+                         [built_on, "op-group-2", "src/main_broke.rs:7"])
+        # Nothing is built, and no group leaves, until main changes in something a build reads.
+        self.task(9)
+        self.task(10)
+        self.commit("main", {"docs/a.md": "b\n"})
+        self.assertEqual(self.step(9, 10), [[1, 2, 3, 4], [6, 7]])
+        self.assertEqual(len(self.calls()), sent + 1)
         self.commit("main", {"base.rs": "fixed\n"})
-        self.assertEqual(self.step(6, 7), [[6, 7]])
-
-    def test_halves_failing_at_different_places_both_split(self):
-        self.result(1, 1)
         self.step()
-        self.result(2, 1, ["src/a.rs:1"])
-        self.result(3, 1, ["src/b.rs:2"])
+        self.assertEqual(self.calls()[-2:], [f"relaunch op-group-{n} op-group-{n} retry" for n in (1, 2)])
+        self.assertIn("main", self.holds(1))
+        self.assertEqual([self.prs()[n]["state"] for n in ("5", "8")], ["OPEN", "OPEN"])
+        self.assertEqual(self.step(9, 10), [[1, 2, 3, 4], [6, 7], [9, 10]])
+
+    def test_a_group_red_where_a_build_blamed_main_waits(self):
+        (self.state / "T-99.base-red").write_text("0" * 40 + "\nT-100\nsrc/a.rs:1 E0004\n")
+        sent = len(self.calls())
+        self.red(1, ["src/a.rs:1", "src/b.rs:2"])
+        self.assertEqual(len(self.calls()), sent)
+        self.assertIn("waits for main", self.out)
+
+    def test_a_group_built_on_a_red_main_waits_and_one_built_since_does_not(self):
+        (self.state / ".main-red").write_text(self.sh("git", "rev-parse", "origin/main") + "\n")
+        self.red(1, ["src/a.rs:1"])
+        self.assertEqual(self.marked("base-red"), ["op-group-1"])
+        self.commit("main", {"base.rs": "fixed\n"})
         self.step()
-        self.assertEqual(self.marked("group-solo"), ["T-1", "T-2", "T-3", "T-4"])
-        self.assertNotIn("main is broken", self.out)
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+        self.red(1, ["src/a.rs:1"])
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry wide")
 
-    def test_a_red_group_on_a_red_main_blames_nobody(self):
-        (self.state / ".main-red").write_text("x")
-        self.result(1, 1, ["src/a.rs:1"])
-        self.assertEqual(self.step(), [])
-        self.assertEqual(self.marked("group-solo"), [])
+    def test_a_wrong_blame_on_main_does_not_hold_a_group_for_good(self):
+        (self.state / "T-99.base-red").write_text("0" * 40 + "\nT-100\nsrc/a.rs:1\n")
+        for _ in range(groups.TRIES):
+            self.red(1, ["src/a.rs:1"])
+            self.assertEqual(self.marked("base-red"), ["T-99", "op-group-1"])
+            os.utime(self.state / "op-group-1.exit", (time.time() - 30000,) * 2)
+            os.utime(self.state / "op-group-1.base-red", (time.time() - 29000,) * 2)
+            self.step()
+            self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+        self.red(1, ["src/a.rs:1"])
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry wide")
 
-    def test_a_member_that_changes_or_closes_takes_the_group_apart(self):
+    def test_a_members_new_commits_are_merged_in(self):
+        self.result(1, 0)
+        self.step()
+        fix = self.commit_in_group("fix.rs")
         self.commit("task/T-2", {"more.rs": "m\n"})
         self.assertEqual(groups.check("op-group-1"), 1)
-        self.assertEqual(self.step(), [])
-        self.assertIn("#2 has commits", self.prs()["5"]["said"])
         self.assertEqual(self.step(1, 2, 3, 4), [[1, 2, 3, 4]])
+        self.assertEqual(groups.check("op-group-1"), 0)
+        self.assertEqual(self.holds(1), ["T-1", "T-2", "T-3", "T-4", "main"])
+        self.sh("git", "merge-base", "--is-ancestor", fix, "origin/op/group-1")
+        self.assertEqual(groups.load()["groups"][0]["status"], "building")
+        self.assertEqual((self.prs()["5"]["state"], self.prs()["5"]["draft"]), ("OPEN", True))
+
+    def test_a_member_that_rewrote_its_branch_is_taken_as_it_is_now(self):
+        old = self.sh("git", "rev-parse", "task/T-2")
+        self.sh("git", "branch", "-D", "task/T-2")
+        self.sh("git", "push", "-q", "origin", "--delete", "task/T-2")
+        self.commit("task/T-2", {"f2.rs": "again\n"})
+        self.assertEqual(self.step(1, 2, 3, 4), [[1, 2, 3, 4]])
+        self.assertEqual(self.holds(1), ["T-1", "T-2", "T-3", "T-4", "main"])
+        self.assertFalse(groups.contains(old, "origin/op/group-1"))
+
+    def test_a_member_being_worked_on_again_is_left_out(self):
+        self.commit("task/T-2", {"more.rs": "m\n"})
+        self.assertEqual(self.step(1, 3, 4), [[1, 3, 4]])
+        self.assertEqual(self.marked("grouped"), ["T-1", "T-3", "T-4"])
+        self.assertEqual(self.marked("group-solo"), [])
+
+    def test_a_member_that_closes_is_left_out_and_the_rest_carry_on(self):
         self.prs({**self.prs(), "3": {"state": "CLOSED", "head": "task/T-3"}})
         self.assertEqual(self.step(1, 2, 4), [[1, 2, 4]])
+        self.assertEqual(self.prs()["5"]["state"], "OPEN")
+        self.assertEqual(self.holds(1), ["T-1", "T-2", "T-4", "main"])
+
+    def test_members_merged_through_another_group_leave_it(self):
+        for n in (1, 2, 3):
+            self.sh("git", "push", "-q", "origin", f"task/T-{n}:refs/heads/x{n}")
+        self.sh("git", "checkout", "-q", "--detach", "origin/main")
+        self.sh("git", "merge", "-q", "--no-edit", "task/T-1", "task/T-2", "task/T-3")
+        self.sh("git", "push", "-q", "origin", "HEAD:main")
+        self.prs({n: {**p, "state": "MERGED"} if n in "123" else p for n, p in self.prs().items()})
+        self.assertEqual(self.step(4), [])
+        self.assertEqual(self.prs()["5"]["state"], "CLOSED")
+        self.assertIn("fewer than two PRs", self.prs()["5"]["said"])
+
+    def test_a_running_build_is_stopped_before_the_group_changes(self):
+        self.commit("task/T-2", {"more.rs": "m\n"})
+        with mock.patch.object(groups, "watched", lambda key: True):
+            self.step(1, 2, 3, 4)
+        self.assertEqual(self.calls()[-2:], ["other op-group-1 verify-done", "relaunch op-group-1 op-group-1 retry"])
+
+    def test_a_fix_pushed_to_the_groups_branch_is_kept_and_built(self):
+        self.red(1, ["src/a.rs:1"])
+        fix = self.commit_in_group("fix.rs", push=True)
+        self.step()
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+        self.assertEqual(self.sh("git", "rev-parse", "op/group-1"), fix)
+        self.assertEqual(groups.load()["groups"][0]["fixes"], 0)
+        self.step()
+        self.assertEqual(sum("retry" in c for c in self.calls()), 2)
+
+    def test_state_written_before_groups_were_kept_still_loads(self):
+        state = json.loads((self.state / "groups.json").read_text())
+        old = {k: state["groups"][0][k] for k in ("n", "members", "files", "status", "pr", "land_tries")}
+        (self.state / "groups.json").write_text(json.dumps(
+            {"next": 2, "groups": [{**old, "split_of": None, "retried": False}], "reds": {"1": {"n": 1, "errors": []}}, "red_main": "x"}))
+        self.assertEqual(self.red(1, ["src/a.rs:1"]), [[1, 2, 3, 4]])
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry wide")
 
     def test_closing_the_groups_pr_keeps_its_members_apart(self):
         self.prs({**self.prs(), "5": {"state": "CLOSED", "head": "op/group-1"}})
         self.assertEqual(self.step(1, 2, 3, 4), [])
         self.assertEqual(self.marked("group-solo"), ["T-1", "T-2", "T-3", "T-4"])
 
-    def test_a_landing_that_conflicts_regroups_and_another_refusal_is_retried(self):
+    def test_a_conflict_with_main_is_merged_or_costs_only_the_pr_that_has_it(self):
+        self.result(1, 0)
+        self.step()
+        self.commit("main", {"elsewhere.rs": "x\n"})
+        self.prs({**self.prs(), "5": {**self.prs()["5"], "mergeable": "CONFLICTING"}})
+        self.assertEqual(self.step(), [[1, 2, 3, 4]])
+        self.assertEqual(self.holds(1), ["T-1", "T-2", "T-3", "T-4", "main"])
+        self.assertTrue(self.prs()["5"]["draft"])
+        self.result(1, 0)
+        self.step()
+        self.commit("main", {"f2.rs": "theirs\n"})
+        self.assertEqual(self.step(), [[1, 3, 4]])
+        self.assertEqual(self.holds(1), ["T-1", "T-3", "T-4", "main"])
+        self.assertEqual(self.prs()["5"]["state"], "OPEN")
+
+    def test_a_refused_landing_is_retried_then_built_again(self):
         self.result(1, 0)
         (self.dir / "land.rc").write_text("1\n")
         (self.dir / "land.says").write_text("land op-group-1: gh pr edit failed\n")
+        for _ in range(groups.LAND_TRIES - 1):
+            self.assertEqual(self.step(), [[1, 2, 3, 4]])
+            self.assertNotIn("relaunch op-group-1 op-group-1 retry", self.calls())
         self.assertEqual(self.step(), [[1, 2, 3, 4]])
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+        self.result(1, 0)
         (self.dir / "land.says").write_text("land op-group-1: conflicts with origin/main, and a group is never rebased\n")
-        self.assertEqual(self.step(), [])
-
-    def test_an_inconclusive_build_is_sent_again_once_then_split(self):
-        self.result(1, 99)
         self.assertEqual(self.step(), [[1, 2, 3, 4]])
-        self.assertIn("relaunch op-group-1 op-group-1 retry", self.calls())
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+
+    def test_an_inconclusive_build_is_sent_again_then_halved(self):
+        for _ in range(groups.TRIES):
+            self.result(1, 99)
+            self.assertEqual(self.step(), [[1, 2, 3, 4]])
+            self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
         self.result(1, 99)
         self.assertEqual(self.step(), [[1, 2], [3, 4]])
+
+    def age(self, seconds):
+        state = json.loads((self.state / "groups.json").read_text())
+        state["groups"][0]["sent"] -= seconds
+        (self.state / "groups.json").write_text(json.dumps(state))
 
     def test_a_dead_watcher_is_resumed(self):
         launched = self.state / "op-group-1.cloud.launched"
         launched.touch()
-        self.step()
-        self.assertFalse([c for c in self.calls() if "resume" in c])
         os.utime(launched, (time.time() - 900,) * 2)
         self.step()
+        self.assertFalse([c for c in self.calls() if "resume" in c])
+        self.age(900)
+        self.step()
         self.assertIn("other resume op-group-1 op-group-1", self.calls())
+
+    def test_a_build_that_can_never_report_is_sent_again(self):
+        self.age(900)  # nothing launched, nothing watching: it died in the queue
+        self.step()
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+        self.age(900)
+        (self.state / "op-group-1.cloud.launched").touch()
+        os.utime(self.state / "op-group-1.cloud.launched", (time.time() - 900,) * 2)
+        self.stub("other", "exit 4")
+        self.step()
+        self.assertEqual(sum("retry" in c for c in self.calls()), 2)
 
     def test_check_passes_only_an_unchanged_group(self):
         self.assertEqual(groups.check("op-group-1"), 0)

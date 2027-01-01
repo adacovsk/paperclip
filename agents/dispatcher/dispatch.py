@@ -787,7 +787,8 @@ def main_repair_body(markers: list[BaseRed], main_sha: str, worktree: str, branc
     listed = "\n".join(f"- {e}" for e in errors[:30]) or (
         "- (no error lines recorded in the markers; read the escalation comments on the tasks below)"
     )
-    who = ", ".join(sorted({issue_link(m.escalated) for m in markers}))
+    # A group of PRs (group_prs.py) escalates as `op-group-<n>`, which is no task to link.
+    who = ", ".join(sorted({m.escalated if m.escalated.startswith("op-") else issue_link(m.escalated) for m in markers}))
     return (
         f"worktree: {worktree}\nbranch:   {branch}\n\n"
         f"Main-repair: origin/main {main_sha} is red; {escalated_on_it(markers)}.\n\n"

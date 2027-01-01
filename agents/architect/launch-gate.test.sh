@@ -67,6 +67,11 @@ gate passed T-3 "$A"; gate check T-10;         check "a pass on an older base pr
 gate passed op-x "$C"; gate check T-10;        check "an operator branch's pass proves nothing" "$RC" 3
 gate passed T-9 "$C"; gate check T-10;         check "a pass on the new main releases the lane" "$RC" 0
 gate check T-11;                               check "  ...for every task, with old markers left" "$RC" 0
+reset; red op-group-1 "$B"; red op-group-2 "$B"; gate check op-group-3
+check "a group is held, and sent as the probe, like a task" "$RC" 0
+gate check op-group-2;                         check "  ...one at a time" "$RC" 3
+gate passed op-group-3 "$C"; gate check T-10;  check "  ...and its pass releases the lane" "$RC" 0
+red T-1 "$B"; red T-2 "$B"
 touch -d '+1 minute' "$S/T-1.base-red" "$S/T-2.base-red"; gate check T-11
 check "markers written after the pass count again" "$([ -f "$S/.main-red" ] && echo red)" red
 

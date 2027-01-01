@@ -1368,6 +1368,10 @@ class BaseRedMainRepair(unittest.TestCase):
         body = dispatch.main_repair_body([self.marker("T-1")], self.MAIN, "w", "b")
         self.assertIn("is red; 1 verify escalated on it.", body)
 
+    def test_a_group_that_blames_main_is_named_without_a_link(self):
+        body = dispatch.main_repair_body([dispatch.parse_base_red("op-group-3", f"{self.MAIN}\nop-group-3")], self.MAIN, "w", "b")
+        self.assertIn("Escalated by: op-group-3.", body)
+
     def test_body_lists_each_error_once_under_compile_errors(self):
         e = "src/a.rs:3 E0252 dup import"
         body = dispatch.main_repair_body(

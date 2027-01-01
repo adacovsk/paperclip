@@ -160,10 +160,22 @@ and builds that once:
 
 - green: `land.sh` marks the group's PR ready. The operator merges it with
   `architect/op-merge.sh <pr>`, which merges every PR in it. To leave one out, close it:
-  the group is taken apart and the rest are grouped again
-- red: each half is built, down to the PR that fails, which is then built alone and
-  handled as any red build. Both halves failing at one location means `main` is broken
+  the rest are built again in the same group PR
+- red because of `main`: the group waits. `main` is to blame when another group or a build
+  already blamed on `main` fails at the same location. The groups record the usual
+  `.base-red` marker, which files the repair. Once `main` changes, it is merged in and the
+  group is built again
+- red for its own reasons: it goes back to the cloud lane to be fixed in the group, at most
+  twice. Still red after that, the PR whose files the errors are in leaves and is built
+  alone, and the rest are built again in the same group PR. When the errors name no one PR,
+  half the group moves to a new group
+- a member with new commits has them merged in once they are reviewed. One that closes, or
+  is being worked on again, leaves
+- a fix pushed to the group's branch is kept and built
 - a PR in a group is built, landed and judged by nothing else (`{parent}.grouped`)
+
+A group's PR is closed only when fewer than two PRs are left in it, or when it could not be
+sent to be built for six hours.
 
 `group_prs.py status` lists the groups. <!-- privacy-ok: the pipeline's own scripts, not project source --> A main-repair, a dependency bump and a
 `Priority-verify:` task are built alone at once.
