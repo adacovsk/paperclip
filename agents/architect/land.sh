@@ -127,6 +127,7 @@ case "$rc" in
 esac
 
 resolve() {
+  ! is_group "$task" || model "conflicts with origin/main, and a group is never rebased"
   # Step 0's conflict rule: offload the un-rebased head in resolve mode, once.
   [ ! -e "$S/$task.cloud.resolve" ] || model "conflicts with origin/main and a resolve verify was already tried"
   rm -f "$S/$task.exit"

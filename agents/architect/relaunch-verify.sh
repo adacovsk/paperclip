@@ -53,6 +53,7 @@ branch="$(key_branch "$task")"
 wt="$(key_worktree "$task")"
 cd "${wt:-/nonexistent}" 2>/dev/null || { say "no worktree"; exit 1; }
 [ "$(git branch --show-current)" = "$branch" ] || { say "worktree is not on $branch"; exit 1; }
+[ ! -e "$S/$task.grouped" ] || { say "its build is $(cat "$S/$task.grouped")'s (group_prs.py)"; exit 1; }
 # A verdict that was read and never judged. A first launch finishes that instead
 # of building again; every mode has to have the unjudged cloud commits off the
 # branch before the sync below merges main on top of them.
@@ -115,6 +116,7 @@ case "$mode" in
     if sync; then
       offload "first launch" "$express"
     fi
+    ! is_group "$task" || { say "conflicts with origin/main, and a group is never rebased"; exit 1; }
     # Step 0: a conflict goes to the lane in resolve mode, from the un-rebased
     # head; only a resolve already tried makes it a model's (and the operator's).
     [ ! -e "$S/$task.cloud.resolve" ] || { say "conflicts with origin/main and a resolve verify was already tried"; exit 1; }

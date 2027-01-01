@@ -44,7 +44,10 @@ whole instruction set. This script runs those rows directly:
                                              detached); refused -> one Planner task
   verify sentinel not yet routed            -> settle it without a model, or wake the
                                              Architect on that Verify once
-  Verify dispatched                         -> launch it here, in the cloud lane or locally,
+  Verify dispatched, cloud lane on          -> it waits to be built with others, at most
+                                             GROUP_WAIT_S: architect/group_prs.py, detached,
+                                             builds, splits and lands the groups
+  Verify dispatched, built alone            -> launch it here, in the cloud lane or locally,
                                              the Verify assigned to the Dispatcher until
                                              a model is needed
   Dispatcher's Verify, watcher dead         -> resume it (cloud-verify.sh resume)
@@ -1111,7 +1114,7 @@ def open_prs(project: Path) -> list[dict]:
     """Every open PR, drafts included: number, title, body, head branch and commit, draft flag, mergeability."""
     out = subprocess.run(
         ["gh", "pr", "list", "--state", "open", "--limit", "500", "--json",
-         "number,title,body,headRefName,headRefOid,isDraft,mergeable"],
+         "number,title,body,headRefName,headRefOid,baseRefName,isDraft,mergeable"],
         cwd=project, capture_output=True, text=True, timeout=60, check=True,
     ).stdout
     return json.loads(out)
@@ -1738,6 +1741,10 @@ def sweep(api: Api, project: Path) -> None:
         close_superseded(api)
     with skip_unreachable("requeue-base-red"):
         requeue_base_red(api.dry_run)
+    # Before route_sentinels: a PR this puts in a group is no longer that step's to land.
+    if prs is not None:
+        with skip_unreachable("group-prs"):
+            group_prs(api, agents, prs)
     with skip_unreachable("route-sentinels"):
         route_sentinels(api, agents, project)
     with skip_unreachable("file-main-repair"):
@@ -1899,16 +1906,26 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
                 # here reads either until it has finished.
                 print(f"sentinel {verify['identifier']}: land.sh is still running", flush=True)
                 continue
+            if group_mark(parent, "grouped").exists():
+                continue  # its group's build is its build
             path = VERIFY_DIR / f"{parent}.exit"
             try:
                 code, mtime = path.read_text().strip(), path.stat().st_mtime
             except OSError:
-                if not seeding:
-                    building.append((verify, parent, mine))
+                if seeding:
+                    continue
+                if mine and not repair and group_mark(parent, "group-solo").exists() \
+                        and not (VERIFY_DIR / f"{parent}.cloud.launched").exists():
+                    if launch_budget_left():
+                        launch_verify(api, agents, verify, parent_issue)
+                    continue
+                building.append((verify, parent, mine))
                 continue  # no result yet: the build is out, or the Architect has not launched it
             key = f"{code}|{mtime}"
             if state.get(verify["identifier"]) == key:
                 continue
+            if code == "0" and group_mark(parent, "group-wait").exists():
+                continue  # `main` moved under it: it is built again with others, not alone
             if verify["status"] == "blocked" and not result_after_park(verify, mtime):
                 continue  # its block comment already answers this result
             if seeding:
@@ -2008,6 +2025,78 @@ def route_sentinels(api: Api, agents: dict, project: Path) -> None:
             tend_launch(api, agents, verify, parent, held=mine)
 
 
+def group_mark(parent: str, kind: str) -> Path:
+    """group_prs.py's record on a task: `grouped`, `group-wait` or `group-solo`."""
+    return VERIFY_DIR / f"{parent}.{kind}"
+
+
+def groupable(parent: dict) -> bool:
+    """Whether a task's build may be shared. A main-repair and a priority verify must not wait."""
+    return os.environ.get("ARCHITECT_CLOUD_LANE") == "1" and not needs_architect(parent) and not priority_verify(parent)
+
+
+def waits_for_group(parent: dict) -> bool:
+    return groupable(parent) and not group_mark(parent["identifier"], "group-solo").exists()
+
+
+def group_candidates(api: Api, agents: dict, prs: list[dict]) -> list[dict]:
+    """The PRs whose next step is a build that none is out for: finished, reviewed, based on `main`."""
+    by_branch = {pr["headRefName"]: pr for pr in prs if pr.get("baseRefName") == "main"}
+    owners = {agents.get("Architect"), agents.get("Dispatcher")} - {None}
+    out: dict[str, dict] = {}
+    for verify in api.issues(status="in_review"):
+        if stage_of(verify) != "verify" or not verify.get("parentId") or verify.get("hold") or verify.get("activeRun") \
+                or verify.get("assigneeAgentId") not in owners or DEPENDENCY_BUMP.match(verify["title"]):
+            continue
+        with skip_item(f"group   {verify['identifier']}"):
+            parent = api.get(f"/issues/{verify['parentId']}")
+            task = parent["identifier"]
+            pr = by_branch.get(f"task/{task}")
+            if pr is None or not groupable(parent) or watcher_alive(task) or landing_running(task):
+                continue
+            try:
+                code = (VERIFY_DIR / f"{task}.exit").read_text().strip()
+            except OSError:
+                code = ""
+            # No result but a launch on record: its VM may have published, and the resume reads that.
+            if code not in ("", "0") or (not code and (VERIFY_DIR / f"{task}.cloud.launched").exists()):
+                continue
+            out[task] = {"task": task, "pr": pr["number"], "head": pr["headRefOid"], "title": pr["title"]}
+    return list(out.values())
+
+
+def group_step_files() -> tuple[Path, Path, Path]:
+    """The group step's pid, output and exit code (written last), like a landing's."""
+    return tuple(VERIFY_DIR / f"groups.step.{ext}" for ext in ("pid", "out", "rc"))
+
+
+def group_prs(api: Api, agents: dict, prs: list[dict]) -> None:
+    """Report the last group step, and start the next one with this sweep's candidates.
+
+    Detached: it pushes, starts cloud sessions and lands, which outlasts a sweep.
+    """
+    pid_f, out_f, rc_f = group_step_files()
+    if rc_f.exists():
+        for line in (out_f.read_text().splitlines() if out_f.exists() else []):
+            print(line, flush=True)
+        if not api.dry_run:
+            for f in (pid_f, out_f, rc_f):
+                f.unlink(missing_ok=True)
+    if os.environ.get("ARCHITECT_CLOUD_LANE") != "1":
+        return
+    with contextlib.suppress(OSError, ValueError):
+        if landing_alive(int(pid_f.read_text()), "group_prs.py"):
+            return
+    found = group_candidates(api, agents, prs)
+    if api.dry_run:
+        print(f"group   would start group_prs.py with {len(found)} candidate(s)", flush=True)
+        return
+    VERIFY_DIR.mkdir(parents=True, exist_ok=True)
+    (VERIFY_DIR / ".group-candidates.json").write_text(json.dumps(found))
+    proc = start_detached([sys.executable, str(HERE.parent / "architect" / "group_prs.py"), "step"], out_f, rc_f)
+    pid_f.write_text(f"{proc.pid}\n")
+
+
 def built_head(parent: str, cloud: bool) -> str | None:
     """The commit a build was of, from the lane's own record; None when it left none."""
     name = f"{parent}.cloud.launched-head" if cloud else f"{parent}.head"
@@ -2078,6 +2167,13 @@ def launch_verify(api: Api, agents: dict, verify: dict, parent: dict) -> bool:
     # this Dispatcher holds, and never beside a build that is still out.
     if verify.get("assigneeAgentId") != agents.get("Dispatcher") or watcher_alive(parent["identifier"]):
         return False
+    if waits_for_group(parent):
+        if api.dry_run:
+            print(f"verify  {verify['identifier']}: would wait for a group", flush=True)
+        else:
+            group_mark(parent["identifier"], "group-wait").touch()
+            print(f"verify  {verify['identifier']}: waits to be built with others", flush=True)
+        return True
     out = run_relaunch(verify, parent["identifier"], "launch", express=priority_verify(parent))
     if out is not None and out.returncode == 0:
         note = (out.stdout.strip().splitlines() or [""])[-1]
@@ -2470,6 +2566,8 @@ def tend_launch(api: Api, agents: dict, verify: dict, parent: str, held: bool = 
     launch under ten minutes old is left alone while its watcher writes its pid,
     and a local one under two minutes old (its log) while its chain starts.
     """
+    if group_mark(parent, "group-wait").exists():
+        return  # nothing is out: group_prs.py builds it in a group, or hands it back
     log = VERIFY_DIR / f"{parent}.log"
     if watcher_alive(parent):  # first: one file read, where the census below lists every process
         return  # building, or held at launch-gate.sh with no launch recorded yet

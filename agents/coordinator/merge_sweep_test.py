@@ -148,6 +148,17 @@ class MergeSweep(unittest.TestCase):
         self.assertFalse(self.has_ref("task/T-1"))
         self.assertEqual(self.reaped, ["T-1"])
 
+    def test_a_pr_merged_through_its_group_closes(self):
+        self.r.task("T-1", [("a", "1")])
+        head = self.r.g("rev-parse", "origin/task/T-1")
+        self.r.g("checkout", "-qb", "op/group-1", "origin/main")
+        self.r.g("merge", "-q", "--no-ff", "-m", "into the group", "origin/task/T-1")
+        self.r.g("push", "-q", "origin", "op/group-1")
+        self.r.merge_pr("origin/op/group-1")
+        pr = {"number": 7, "headRefName": "task/T-1", "headRefOid": head, "mergeCommit": None}
+        self.assertEqual(ms.find_pr([pr], "T-1").merge_oid, head)
+        self.assertEqual(ms.unlanded(self.r.p, "origin/task/T-1", ms.find_pr([pr], "T-1")), [])
+
     def test_train_with_a_conflict_resolved_pick_closes(self):
         self.r.task("T-2", [("b.txt", "b"), ("c.txt", "c")])
         self.r.train(7, "T-2", resolve=("c.txt", "c, resolved"))

@@ -54,6 +54,12 @@ check "launch beside a live local build hands it to a model" "$(BUILD_LIVE=0 run
 check "  without offloading" "$(offloads)" 0
 OLD=$(git -C "$PAPERCLIP_PROJECT" rev-parse origin/main)
 
+echo op-group-3 > "$S/T-1.grouped"
+check "a task built in a group is not launched by itself" "$(run launch)" 1
+check "  without offloading" "$(offloads)" 0
+check "  names the group" "$(grep -c "op-group-3's" "$DIR/out")" 1
+rm -f "$S/T-1.grouped"
+
 echo 99 > "$S/T-1.exit"
 check "retry offloads the same head" "$(run retry)" 0
 check "retry removed the stale sentinel" "$([ -f "$S/T-1.exit" ] && echo kept || echo gone)" gone

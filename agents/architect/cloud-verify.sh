@@ -1211,6 +1211,7 @@ sync_onto_main() {
 cmd_offload() {
   local task="${1:?task id}" branch="${2:?branch}" verify_task="${3:-$1}"
   [ "${ARCHITECT_CLOUD_LANE:-}" = "1" ] || { echo "cloud lane off (ARCHITECT_CLOUD_LANE unset) — run locally"; exit 1; }
+  [ ! -e "$STATE_DIR/$task.grouped" ] || { echo "its build is $(cat "$STATE_DIR/$task.grouped")'s (group_prs.py)"; exit 1; }
   cmd_settle "$task" || exit 1
   # A rejection at this head goes back to the cloud told why it was discarded:
   # most rejections are a guard the VM skipped or an undeclared edit, which a
@@ -1241,6 +1242,7 @@ cmd_offload() {
   # what stops a new call site from reopening that.
   if [ "${CLOUD_VERIFY_RESOLVE:-}" != "1" ] && ! git merge-base --is-ancestor origin/main HEAD; then
     if ! sync_onto_main "$branch"; then
+      ! is_group "$task" || { echo "conflicts with origin/main, and a group is never rebased"; exit 1; }
       # A conflict is resolve mode's job, the hand-off Step 0 makes, but only
       # once: a resolve that already came back belongs to a model.
       [ ! -e "$STATE_DIR/$task.cloud.resolve" ] \

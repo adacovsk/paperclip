@@ -173,6 +173,25 @@ run PR_HEAD=op/thing; check "exit" "$RC" 1
 check "not launched" "$(grep -c '^relaunch' "$CALLS")" 0
 has "names the branch" "no worktree has op/thing checked out"
 
+echo "a group merges like any op branch while its members are as built"
+reset; echo success > "$DIR/status"
+stub groups "echo \"groups \$*\" >> $CALLS; echo \"\${GROUP_SAYS:-fine}\"; exit \${GROUP_RC:-0}"
+export OP_MERGE_GROUPS="$DIR/groups"
+run PR_HEAD=op/group-3; check "exit" "$RC" 0
+check "checked, then merged" "$(cut -d' ' -f1,2,3 "$CALLS" | tr '\n' '|')" "groups check op-group-3|merge pr merge|"
+run PR_HEAD=op/group-3 GROUP_RC=1 GROUP_SAYS="#5 is closed"; check "a changed member refuses it" "$RC" 1
+check "  not merged" "$(grep -c '^merge' "$CALLS")" 0
+has "  says which" "#5 is closed"
+run PR_HEAD=op/group-3 PR_DRAFT=true; check "a group still building waits" "$RC" 3
+run PR_HEAD=op/group-3 PR_MERGEABLE=CONFLICTING; check "a conflicting group waits" "$RC" 3
+check "  and is never relaunched from here" "$(grep -cE '^(relaunch|land|merge)' "$CALLS")" 0
+
+echo "a PR whose build is a group's is not built or merged by itself"
+reset; echo success > "$DIR/status"; echo op-group-3 > "$S/T-1.grouped"
+run; check "exit" "$RC" 3
+check "nothing called" "$(wc -l < "$CALLS")" 0
+has "names the group" "op-group-3"
+
 echo "several PRs: one waiting does not stop the next, and the worst result wins"
 reset; echo success > "$DIR/status"
 : > "$CALLS"; OUT="$(MERGE_RC=1 bash "$SUT" 7 8 2>&1)"; RC=$?

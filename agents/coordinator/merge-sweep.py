@@ -36,6 +36,9 @@ disposition (Landed, with the PR), PATCH the parent `done`, then remove the
 worktree (never forced — a dirty one is kept and reported), the local branch
 and the remote `task/<id>` branch.
 
+A PR merged through its group (`op/group-<n>`, architect/group_prs.py) has no merge of
+its own. Its head stands in for the merge commit: the gate asks that it be on `main`.
+
 A closed-unmerged PR is not handled here; it is a decision for the Coordinator.
 
 Usage: merge-sweep.py [--dry-run]
@@ -100,12 +103,12 @@ def merged_prs(project: Path) -> list[dict]:
 def find_pr(prs: list[dict], identifier: str) -> Pr | None:
     """The task's merged PR: `task/<id>` first, else a `train/<n>/<id>` head."""
     train = re.compile(rf"^train/\d+/{re.escape(identifier)}$")
-    hits = [p for p in prs if p.get("mergeCommit") and p["headRefName"] == f"task/{identifier}"]
+    hits = [p for p in prs if p["headRefName"] == f"task/{identifier}"]
     hits = hits or [p for p in prs if p.get("mergeCommit") and train.match(p["headRefName"])]
     if not hits:
         return None
     p = hits[0]
-    return Pr(p["number"], p["headRefName"], p["headRefOid"], p["mergeCommit"]["oid"])
+    return Pr(p["number"], p["headRefName"], p["headRefOid"], (p.get("mergeCommit") or {}).get("oid") or p["headRefOid"])
 
 
 def snapshot_ref(project: Path, pr: Pr) -> str | None:

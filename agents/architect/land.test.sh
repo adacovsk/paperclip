@@ -99,6 +99,14 @@ green; : > "$S/T-1.cloud.main-repair"
 r=$(RELAUNCH_RC=1 RELAUNCH_SAYS="neither rebase nor merge onto origin/main succeeds" run)
 check "a main-repair's conflict is offloaded as one" "$(called 'cv 1 offload T-1 task/T-1 T-9 repair')" 1
 rm -f "$S/T-1.cloud.main-repair"
+git worktree add -q -b op/group-3 "$DIR/wt-group" main
+(cd "$DIR/wt-group" && echo g > g.txt && git add g.txt && git commit -qm group && git push -q -u origin op/group-3)
+green; for f in "$S"/T-1.*; do cp "$f" "$S/op-group-3.${f##*/T-1.}"; done; : > "$CALLS"
+RELAUNCH_RC=1 RELAUNCH_SAYS="neither rebase nor merge onto origin/main succeeds" PRS="9 OPEN true" \
+  bash "$SUT" op-group-3 op-group-3 "Group 3" > "$DIR/out" 2>&1; check "a group's conflict -> 1" "$?" 1
+check "  never resolved" "$(called cv)" 0
+check "  says it conflicts" "$(grep -c 'conflicts with origin/main, and a group' "$DIR/out")" 1
+git worktree remove --force "$DIR/wt-group"; rm -f "$S"/op-group-3.*
 green; : > "$S/T-1.cloud.resolve"
 r=$(RELAUNCH_RC=1 RELAUNCH_SAYS="neither rebase nor merge onto origin/main succeeds" run)
 check "conflict after a resolve -> 1" "$r" 1
