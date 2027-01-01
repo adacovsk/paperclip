@@ -15,8 +15,9 @@
 # accepts or rejects those commits (`accept_cloud_work`): they must descend from
 # the launched head, touch only the task's files, regenerated schemas or declared
 # diff-caused fixes (for a main-repair task, any declared fix to an existing Rust
-# file — see `check_main_repair_edit`), add no lint or test suppression, delete no file, and pass
-# the guard suite locally. Accepted work is
+# file — see `check_main_repair_edit`), add no lint or test suppression, delete no file, and come
+# with a verdict that records the guard suite green on the VM. Nothing here runs the
+# suite: this box compiles and checks nothing. Accepted work is
 # fast-forwarded into the worktree and the Architect lands it through its
 # ordinary Landing; rejected work earns one informed retry at the same head, and
 # only a second rejection sends the task to the local chain. A branch that
@@ -25,9 +26,9 @@
 # publishes the rewritten branch.
 # The operator's merge remains the final gate.
 #
-# AN INTERRUPTED ACCEPTANCE IS NOT AN ACCEPTANCE. The guard suite needs the VM's
-# commits in the worktree, so between the fast-forward and the suite's answer the
-# task branch holds commits this box has not judged. A watcher killed there rolls
+# AN INTERRUPTED ACCEPTANCE IS NOT AN ACCEPTANCE. Between the fast-forward and the
+# record of it (for a resolve, a push to origin) the
+# task branch holds commits this box has not accepted. A watcher killed there rolls
 # nothing back. `<task>.cloud.pending` names the verdict ref from the moment it is
 # read until its sentinel is written, and every way back in goes through it:
 # `resume` judges that verdict again (nothing has to be rebuilt), and any other
@@ -166,6 +167,7 @@ gate_check() { CLOUD_PACE_MODEL="$(model_for "$1")" "$GATE" check "$1" 2>/dev/nu
 verify_prompt() {
   local task="$1" head="$2" ref="$3" cap="$4" repair="${5:-0}" resolve="${6:-0}" wide="${7:-0}" prior="${8:-}"
   local repair_text="" sync_text rebased_line="" prior_text=""
+  if [ -f "$STATE_DIR/$task.cloud.gate" ]; then gate_prompt "$task" "$head" "$ref"; return; fi
   if [ "$wide" = "1" ]; then
     repair_text="
    WIDE SCOPE. A previous verify of this task finished red on errors outside
@@ -353,6 +355,51 @@ cmd: <command> = <exit status>        (one line per command you ran)
 PROMPT
 }
 
+# GATE ONLY. Landing syncs a built branch onto main, and the synced head needs the
+# project's landing gate (no cargo) before it can go up. The gate runs on a VM like
+# every other check. The session judges and never fixes: a fix would land on a head
+# cargo has not built.
+gate_prompt() {
+  local task="$1" head="$2" ref="$3"
+  cat <<PROMPT
+Run the landing gate on commit ${head} of task ${task}. Do not run cargo, do not
+edit any file, do not fix anything, and make no commit but the empty one in step 4.
+
+HARD LIMITS. The only ref you may push is ${ref}. Never push any other branch,
+never open, comment on or merge a pull request, never change repository settings.
+
+1. git fetch origin ${head} main && git checkout --detach ${head}
+   Do NOT rebase or merge. BASE=\$(git merge-base HEAD origin/main)
+2. bash .claude/hooks/session-start.sh
+   PYTHONPATH=scripts bash scripts/verify.sh
+   Run the second in the background with timeout: 7200000 and wait for its completion
+   notification; do not poll its log. Record both exit statuses.
+   If the gate changed tracked files, leave them uncommitted.
+3. Write the verdict text to a file outside the repository:
+
+CLOUD-VERIFY-V2
+task: ${task}
+launched: ${head}
+base: <\$BASE>
+result: PASS | FAIL | INCONCLUSIVE
+guards: <exit status of verify.sh>
+cmd: bash .claude/hooks/session-start.sh = <exit status>
+cmd: PYTHONPATH=scripts bash scripts/verify.sh = <exit status>
+--- errors ---
+<empty on PASS; otherwise the full output of each failed stage>
+
+   result is PASS only if verify.sh exited 0, FAIL if it reported a failure, and
+   INCONCLUSIVE if it was stopped before it finished.
+4. Publish, whatever the result:
+     git commit --allow-empty -F <file>
+     git push origin HEAD:${ref}
+   If the push fails, print the error. Then stop.
+PROMPT
+}
+
+# Whether a verdict records the project's landing gate at exit 0.
+gate_green() { grep -qE '^cmd: .*scripts/verify\.sh( .*)? = 0$' <<< "$1"; }
+
 cmd_launch() {
   local task="${1:?task id}" branch="${2:?branch}"
   mkdir -p "$STATE_DIR"
@@ -394,7 +441,8 @@ field() { printf '%s\n' "$1" | sed -n "s/^$2: *//p" | head -1; }
 # The lock is released before the launch itself, so a slow launch never blocks
 # the next one for longer than the spacing.
 #
-# RE-CHECKS GO FIRST. `<task>.freshness` marks a build that already passed and is
+# RE-CHECKS GO FIRST, and so do landing gates (`<task>.cloud.gate`), which are
+# minutes long and all that stands between a built branch and its merge. `<task>.freshness` marks a build that already passed and is
 # out again because main moved (relaunch-verify.sh). In one line with everything
 # else it waited behind every branch never built, and the longer it waited the
 # likelier main was to move under it again: with sixty first builds in line, four
@@ -414,7 +462,8 @@ field() { printf '%s\n' "$1" | sed -n "s/^$2: *//p" | head -1; }
 # old place and not to the back.
 space_launch() {
   local task="$1" stamp="$STATE_DIR/.last-launch" queue="$STATE_DIR/.launch-queue" last now wait t ticket="" class=1
-  if [ -s "$STATE_DIR/$task.freshness" ] || [ -f "$STATE_DIR/$task.cloud.main-repair" ]; then class=0; fi
+  if [ -s "$STATE_DIR/$task.freshness" ] || [ -f "$STATE_DIR/$task.cloud.main-repair" ] \
+     || [ -f "$STATE_DIR/$task.cloud.gate" ]; then class=0; fi
   # Locked under a hidden name, then moved into view: a ticket is never visible
   # unlocked while its owner lives. No ticket means no order, not no launch.
   if mkdir -p "$queue" 2>/dev/null; then
@@ -649,6 +698,7 @@ reoffload() {
     [ ! -f "$STATE_DIR/$task.cloud.main-repair" ] || export CLOUD_VERIFY_MAIN_REPAIR=1
     [ ! -f "$STATE_DIR/$task.cloud.resolve" ] || export CLOUD_VERIFY_RESOLVE=1
     [ ! -f "$STATE_DIR/$task.cloud.wide" ] || export CLOUD_VERIFY_WIDE=1
+    [ ! -f "$STATE_DIR/$task.cloud.gate" ] || export CLOUD_VERIFY_GATE_ONLY=1
     cmd_offload "$task" "$branch" "$WAKE_ISSUE"
   ) >> "$STATE_DIR/$task.cloud.log" 2>&1 && return 0
   printf '98\n' > "$STATE_DIR/$task.exit"
@@ -714,8 +764,9 @@ judge_verdict() {
   elif [ "$rc" -eq 94 ]; then
     ( accept_superseded "$task" ) >> "$STATE_DIR/$task.cloud.log" 2>&1 || rc=95
   fi
-  # Before the sentinel: landing deletes `<task>.base`.
-  [ "$rc" -ne 0 ] || "$GATE" passed "$task" "$(cat "$STATE_DIR/$task.base" 2>/dev/null)" >> "$STATE_DIR/$task.cloud.log" 2>&1 || true
+  # Before the sentinel: landing deletes `<task>.base`. A gate-only run built
+  # nothing, so it says nothing about whether main compiles.
+  [ "$rc" -ne 0 ] || [ -f "$STATE_DIR/$task.cloud.gate" ] || "$GATE" passed "$task" "$(cat "$STATE_DIR/$task.base" 2>/dev/null)" >> "$STATE_DIR/$task.cloud.log" 2>&1 || true
   printf '%s\n' "$rc" > "$exit_file"
   rm -f "$STATE_DIR/$task.cloud.pending"
   wake
@@ -852,6 +903,7 @@ accept_cloud_work() {
   [ -f "$STATE_DIR/$TASK.cloud.resolve" ] && resolve=1
 
   git diff --quiet "$work" "$ref" || reject "verdict commit carries file changes"
+  [ ! -f "$STATE_DIR/$TASK.cloud.gate" ] || [ "$work" = "$lease" ] || reject "a gate-only run published commits"
   local task_files body why repair=0
   body="$(cat "$STATE_DIR/$TASK.cloud.verdict" 2>/dev/null)"
   # Accepted, and killed before the sentinel: only the bookkeeping is left.
@@ -963,15 +1015,19 @@ accept_cloud_work() {
     reject "cloud commits delete files"
   fi
 
-  # A FAIL verdict cannot land, so its commits are not taken. Taking them would
-  # cost the local guard run below, queued behind every other gate on the shared
-  # slots, for work whose result is already red; and they cannot be taken without
-  # it, because Landing trusts the cloud's own verify for a later PASS and this
-  # run is the only local check the VM's commits ever get. The worktree stays at
+  # A FAIL verdict cannot land, so its commits are not taken. The worktree stays at
   # the launched head and the next launch builds the fix again.
   if [ "$(field "$body" result)" = FAIL ] && [ "$work" != "$lease" ]; then
     echo "not taken: FAIL verdict; $(git rev-list --count "$from..$work") commit(s) left on $ref, worktree stays at $lease"
     return 0
+  fi
+
+  # The guard suite is judged from the verdict, not run again: the operator's machine
+  # runs no checks, and a re-run here held finished work for hours. What bounds an
+  # untrusted VM is the scope, suppression and deletion checks above, which read the
+  # commits themselves, and the operator's merge.
+  if [ "$work" != "$lease" ] && ! gate_green "$body"; then
+    reject "the verdict does not record scripts/verify.sh green on the cloud commits"
   fi
 
   if [ "$resolve" = 1 ]; then
@@ -979,22 +1035,6 @@ accept_cloud_work() {
   else
     git merge -q --ff-only "$work" || reject "fast-forward to cloud work failed"
   fi
-  if [ "$work" != "$lease" ]; then
-    export PATH="${CLOUD_VERIFY_PIXI_BIN:-$HOME/.pixi/bin}:$PATH"
-    # Through verify-sem.sh: a task worktree runs its own copy of the gate, and
-    # one forked before the gate bounded itself would run beside every other.
-    # On its own slot pool, as a landing's gate is (land.sh): the shared pool
-    # bounds Workers' and push hooks' self-checks, and finished cloud work queued
-    # behind them holds a merge for the length of their runs.
-    if ! command -v pixi >/dev/null \
-       || ! VERIFY_SEM_DIR="${ACCEPT_SEM_DIR:-/tmp/verify-sem-$(id -u)-accept}" \
-            VERIFY_SEM_SLOTS="${ACCEPT_SEM_SLOTS:-2}" \
-            "$(dirname "$0")/verify-sem.sh" pixi run -e dev verify; then
-      git reset -q --keep "$lease"
-      reject "guard suite failed (or pixi unavailable) on the cloud commits"
-    fi
-  fi
-
   # A resolved branch is a rewrite of the one on origin, so Landing's plain push
   # would be refused. Publish it here, leased on the head this box launched, so
   # a branch someone else moved meanwhile is refused rather than overwritten.
@@ -1183,6 +1223,8 @@ cmd_offload() {
         || { echo "conflicts with origin/main and a resolve verify was already tried"; exit 1; }
       echo "conflicts with origin/main — offloading in resolve mode"
       CLOUD_VERIFY_RESOLVE=1
+      # A resolution is new code, so it needs the whole build and not the gate alone.
+      CLOUD_VERIFY_GATE_ONLY=""
     fi
   fi
   git merge-base HEAD origin/main > "$STATE_DIR/$task.base" || { echo "cannot read origin/main"; exit 1; }
@@ -1190,14 +1232,14 @@ cmd_offload() {
   # load, and the Architect's run ends and kills this command mid-hook — after
   # `.base` is written, before the push — leaving no sentinel and a guard-rewritten
   # baseline that makes the next offload refuse as uncommitted. The push is only
-  # the VM's input; the VM runs the suite and acceptance re-runs it on this box.
+  # the VM's input, and the VM runs the suite.
   git push -q --no-verify --force-with-lease -u origin "HEAD:$branch" || { echo "push of $branch failed"; exit 1; }
   rm -f "$STATE_DIR/$task.exit" "$STATE_DIR/$task.cloud.head" "$STATE_DIR/$task.cloud.verdict" "$STATE_DIR/$task.base-red" "$STATE_DIR/$task.superseded" \
     "$STATE_DIR/$task.cloud.pending"
   # Recorded as a file, not passed as env: the watcher runs in a transient scope
   # that does not inherit the caller's environment.
   local mode var mark
-  for mode in main-repair:CLOUD_VERIFY_MAIN_REPAIR resolve:CLOUD_VERIFY_RESOLVE wide:CLOUD_VERIFY_WIDE; do
+  for mode in main-repair:CLOUD_VERIFY_MAIN_REPAIR resolve:CLOUD_VERIFY_RESOLVE wide:CLOUD_VERIFY_WIDE gate:CLOUD_VERIFY_GATE_ONLY; do
     var="${mode#*:}"; mark="${mode%%:*}"
     if [ "${!var:-}" = "1" ]; then
       : > "$STATE_DIR/$task.cloud.$mark"
@@ -1205,6 +1247,8 @@ cmd_offload() {
       rm -f "$STATE_DIR/$task.cloud.$mark"
     fi
   done
+  # What land.sh kept from the build belongs to that build's landing alone.
+  [ "${CLOUD_VERIFY_GATE_ONLY:-}" = 1 ] || rm -f "$STATE_DIR/$task.cloud.built-verdict" "$STATE_DIR/$task.cloud.built-note"
   local why held=""
   why="$(gate_check "$task")"; [ $? -ne 3 ] || held=", held: $why"
   detach "$task" watch "$task" "$branch" "$verify_task"

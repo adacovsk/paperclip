@@ -29,7 +29,6 @@ printf '#!/usr/bin/env bash\necho "$*" >> %s\n' "$DIR/gate.log" > "$BIN/gate-ope
 export CLOUD_VERIFY_GATE="$BIN/gate-open"
 # Acceptance waits for a landing slot; the real pool would hold this suite behind
 # every landing on the machine.
-export ACCEPT_SEM_DIR="$DIR/accept-sem"; mkdir -p "$ACCEPT_SEM_DIR"
 
 trap 'rm -rf "$DIR"' EXIT
 PASS=0; FAIL=0
@@ -447,8 +446,9 @@ rm -f "$BIN/curl"
 echo "acceptance of cloud commits (real git):"
 # The trust boundary, so it runs against real repositories rather than stubs.
 REALPATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$BIN" | paste -sd:)"
-PIXI="$DIR/pixi-bin"; mkdir -p "$PIXI"
-printf '#!/usr/bin/env bash\nexit "${PIXI_RC:-0}"\n' > "$PIXI/pixi"; chmod +x "$PIXI/pixi"
+# The VM's own record that the guard suite passed; without it cloud commits are refused.
+GATE_LINE="cmd: PYTHONPATH=scripts bash scripts/verify.sh = 0"
+ungated() { sed -i '/verify\.sh/d' "$CLOUD_VERIFY_DIR/$1.cloud.verdict"; }
 R="$DIR/repo"
 g() { PATH="$REALPATH" git -C "$R" "$@"; }
 commit() {  # path, content, message
@@ -483,7 +483,7 @@ setup() {
   printf '%s\n' "$BASE_SHA" > "$CLOUD_VERIFY_DIR/$1.base"
   printf '%s\n' "$LEASE" > "$CLOUD_VERIFY_DIR/$1.cloud.launched-head"
   printf 'refs/heads/cloud-verify/%s/%s\n' "$1" "$LEASE" > "$CLOUD_VERIFY_DIR/$1.cloud.ref"
-  printf 'CLOUD-VERIFY-V2\nresult: PASS\n' > "$CLOUD_VERIFY_DIR/$1.cloud.verdict"
+  printf 'CLOUD-VERIFY-V2\nresult: PASS\n%s\n' "$GATE_LINE" > "$CLOUD_VERIFY_DIR/$1.cloud.verdict"
   rm -f "$CLOUD_VERIFY_DIR/$1.cloud.rejected"
   g checkout -q --detach
 }
@@ -495,7 +495,7 @@ publish() {
   g checkout -q "task/$1"
 }
 why() { grep -c -- "$2" "$CLOUD_VERIFY_DIR/$1.cloud.rejected" 2>/dev/null; }
-accept() { ( cd "$R" && PATH="$REALPATH" CLOUD_VERIFY_PIXI_BIN="$PIXI" "$CV" accept "$1" >/dev/null 2>&1 ); }
+accept() { ( cd "$R" && PATH="$REALPATH" "$CV" accept "$1" >/dev/null 2>&1 ); }
 
 setup AA-20; commit src/a.rs "fn fixed() {}" fix; commit assets/schemas/x.json "{}" schemas
 WORK="$(g rev-parse HEAD)"; publish AA-20
@@ -530,16 +530,15 @@ setup AA-27; g rm -q src/a.rs; g -c user.name=t -c user.email=t@t commit -qm del
 accept AA-27;                                   check "deleting a file -> rejected" "$?" 1
 
 setup AA-28; commit src/a.rs "fn fixed() {}" fix; publish AA-28
-( cd "$R" && PATH="$REALPATH" PIXI_RC=1 CLOUD_VERIFY_PIXI_BIN="$PIXI" "$CV" accept AA-28 >/dev/null 2>&1 )
-check "guard suite failing on cloud work -> rejected" "$?" 1
+ungated AA-28; accept AA-28
+check "cloud work with no green guard suite on record -> rejected" "$?" 1
 check "worktree reset to launched head" "$(g rev-parse HEAD)" "$LEASE"
 
-# A FAIL verdict's commits are not taken, so the guard suite never runs for them:
-# PIXI_RC=1 would reject them if it did.
+# A FAIL verdict's commits are not taken, so nothing asks what its guard suite said.
 setup AA-34; commit src/a.rs "fn fixed() {}" fix; publish AA-34
 printf 'CLOUD-VERIFY-V2\nresult: FAIL\n' > "$CLOUD_VERIFY_DIR/AA-34.cloud.verdict"
-( cd "$R" && PATH="$REALPATH" PIXI_RC=1 CLOUD_VERIFY_PIXI_BIN="$PIXI" "$CV" accept AA-34 >/dev/null 2>&1 )
-check "FAIL verdict with commits -> not taken, no guard run" "$?" 0
+ungated AA-34; accept AA-34
+check "FAIL verdict with commits -> not taken, not rejected" "$?" 0
 check "FAIL verdict leaves worktree at launched head" "$(g rev-parse HEAD)" "$LEASE"
 check "FAIL verdict records no rejection" "$([ -f "$CLOUD_VERIFY_DIR/AA-34.cloud.rejected" ] && echo yes || echo no)" no
 
@@ -557,14 +556,21 @@ check "unrelated edit preserved" "$(tail -1 "$R/src/b.rs")" reseeded
 
 setup AA-34; commit src/a.rs "fn fixed() {}" fix; publish AA-34
 printf 'reseeded\n' >> "$R/src/b.rs"
-( cd "$R" && PATH="$REALPATH" PIXI_RC=1 CLOUD_VERIFY_PIXI_BIN="$PIXI" "$CV" accept AA-34 >/dev/null 2>&1 )
+ungated AA-34; accept AA-34
 check "guard failure with unrelated dirt -> rejected" "$?" 1
 check "rollback keeps unrelated edit" "$(tail -1 "$R/src/b.rs")" reseeded
 check "rollback returns to launched head" "$(g rev-parse HEAD)" "$LEASE"
 
+echo "a gate-only run:"
+setup AA-35; : > "$CLOUD_VERIFY_DIR/AA-35.cloud.gate"; publish AA-35
+accept AA-35;                                   check "no commits -> accepted" "$?" 0
+setup AA-36; : > "$CLOUD_VERIFY_DIR/AA-36.cloud.gate"; commit src/a.rs "fn fixed() {}" fix; publish AA-36
+accept AA-36;                                   check "commits of its own -> rejected" "$?" 1
+check "  worktree left at launched head" "$(g rev-parse HEAD)" "$LEASE"
+
 echo "an acceptance whose watcher died:"
 S="$CLOUD_VERIFY_DIR"
-in_wt() { ( cd "$R" && PATH="$REALPATH" CLOUD_VERIFY_PIXI_BIN="$PIXI" "$CV" "$@" 2>&1 ); }
+in_wt() { ( cd "$R" && PATH="$REALPATH" "$CV" "$@" 2>&1 ); }
 # interrupted <task>: verdict read, worktree fast-forwarded to the VM's commits,
 # nothing after that. PENDING_REF is what `poll` leaves; WORK the unjudged head.
 interrupted() {
@@ -609,12 +615,12 @@ check "  ...recorded as accepted" "$(cat "$S/AA-66.cloud.head" 2>/dev/null)" "$W
 check "  ...and nothing pending" "$([ -e "$S/AA-66.cloud.pending" ] && echo yes || echo no)" no
 
 interrupted AA-67
-PIXI_RC=1 in_wt rejudge AA-67 >/dev/null
+ungated AA-67; in_wt rejudge AA-67 >/dev/null
 check "the guard suite's failure is a rejection" "$(cat "$S/AA-67.exit" 2>/dev/null)" 95
 check "  ...with the worktree on the launched head" "$(g rev-parse HEAD)" "$LEASE"
 
 interrupted AA-68; printf '%s\n' "$WORK" > "$S/AA-68.cloud.head"
-PIXI_RC=1 in_wt rejudge AA-68 >/dev/null
+ungated AA-68; in_wt rejudge AA-68 >/dev/null
 check "accepted before the kill -> green without a second suite" "$(cat "$S/AA-68.exit" 2>/dev/null)" 0
 
 interrupted AA-69; g reset -q --keep "$LEASE"
@@ -631,7 +637,7 @@ g update-ref "$(cat "$S/AA-70.cloud.ref")" HEAD; g checkout -qf task/AA-70; g re
 rm -rf "$DIR/origin70.git"; PATH="$REALPATH" git init -q --bare "$DIR/origin70.git"
 g remote add origin "$DIR/origin70.git" 2>/dev/null || g remote set-url origin "$DIR/origin70.git"
 g push -q origin main "$WORK:refs/heads/task/AA-70"; g fetch -q origin
-printf 'CLOUD-VERIFY-V2\nresult: PASS\nrebased-onto: %s\n' "$ONTO" > "$S/AA-70.cloud.verdict"
+printf 'CLOUD-VERIFY-V2\nresult: PASS\nrebased-onto: %s\n%s\n' "$ONTO" "$GATE_LINE" > "$S/AA-70.cloud.verdict"
 in_wt rejudge AA-70 >/dev/null
 check "a resolve killed after its push is accepted" "$(cat "$S/AA-70.exit" 2>/dev/null)" 0
 check "  ...with its new base recorded" "$(cat "$S/AA-70.base")" "$ONTO"

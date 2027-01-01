@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Unit test for land.sh against a throwaway repo, with relaunch-verify.sh, the
-# freshness check, the cloud lane, gh, the landing gate and the PR body stubbed.
+# freshness check, the cloud lane, gh and the PR body stubbed.
 #
 # Run: bash agents/architect/land.test.sh
 set -u
@@ -21,9 +21,8 @@ CALLS="$DIR/calls"
 stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$DIR/$1"; chmod +x "$DIR/$1"; }
 stub relaunch 'echo "relaunch-verify $1: ${RELAUNCH_SAYS:-land}"; exit ${RELAUNCH_RC:-3}'
 stub fresh 'exit ${CODE_MOVED:-1}'
-stub cv "echo \"cv \${CLOUD_VERIFY_RESOLVE:-0} \$*\${CLOUD_VERIFY_MAIN_REPAIR:+ repair}\" >> $CALLS; exit \${CV_RC:-0}"
+stub cv "echo \"cv \${CLOUD_VERIFY_RESOLVE:-0} \$*\${CLOUD_VERIFY_GATE_ONLY:+ gate}\${CLOUD_VERIFY_MAIN_REPAIR:+ repair}\" >> $CALLS; exit \${CV_RC:-0}"
 stub status "echo \"status \$*\" >> $CALLS"
-stub gate "echo \"gate \$*\" >> $CALLS; exit \${GATE_RC:-0}"
 stub body 'printf "## What changed\n- work\n\n## Verification\n- cargo sentinel: 0\n"'
 stub check 'exit 0'
 stub local 'echo "local-landable $1: ${LOCAL_SAYS:-commit abc is stamped architect}"; exit ${LOCAL_RC:-1}'
@@ -40,9 +39,8 @@ stub gh "case \"\$1 \$2\" in
       *) [ -e $DIR/draft ] || cat $DIR/open-pr 2>/dev/null ;;
     esac ;;
 esac"
-export LAND_SEM_DIR="$DIR/sem"
 export LAND_RELAUNCH="$DIR/relaunch" LAND_FRESHNESS="$DIR/fresh" LAND_CV="$DIR/cv" LAND_STATUS="$DIR/status" \
-       LAND_GH="$DIR/gh" LAND_GATE="$DIR/gate" LAND_BODY="$DIR/body" LAND_BODY_CHECK="$DIR/check" \
+       LAND_GH="$DIR/gh" LAND_BODY="$DIR/body" LAND_BODY_CHECK="$DIR/check" \
        LAND_LOCAL="$DIR/local"
 
 git init -q --bare -b main "$DIR/remote.git"
@@ -59,8 +57,14 @@ green() {
   rm -f "$S"/T-1.* "$DIR/open-pr"
   echo 0 > "$S/T-1.exit"
   git -C "$PAPERCLIP_PROJECT" rev-parse origin/main > "$S/T-1.base"
-  printf 'CLOUD-VERIFY-V2\nresult: PASS\nschemas: %s\nout-of-scope: src/x.rs E0004 Foo -- missing arm\n' \
+  printf 'CLOUD-VERIFY-V2\nresult: PASS\nschemas: %s\nout-of-scope: src/x.rs E0004 Foo -- missing arm\ncmd: PYTHONPATH=scripts bash scripts/verify.sh = 0\n' \
     "${1:-proved-empty}" > "$S/T-1.cloud.verdict"
+}
+# gated: what a gate-only run of the worktree's head leaves, after land.sh sent it.
+gated() {
+  echo 0 > "$S/T-1.exit"; : > "$S/T-1.cloud.gate"
+  git -C "$WT" rev-parse HEAD > "$S/T-1.cloud.launched-head"
+  printf 'CLOUD-VERIFY-V2\nresult: %s\ncmd: PYTHONPATH=scripts bash scripts/verify.sh = %s\n' "${1:-PASS}" "${2:-0}" > "$S/T-1.cloud.verdict"
 }
 run() { : > "$CALLS"; bash "$SUT" T-1 T-9 "Do the thing" > "$DIR/out" 2>&1; echo $?; }
 called() { grep -c "^$1" "$CALLS" | tr -d ' '; }
@@ -103,9 +107,6 @@ check "resolve refused -> 1" "$r" 1
 check "  sentinel restored" "$(cat "$S/T-1.exit")" 0
 
 echo "landing"
-green; r=$(GATE_RC=1 run)
-check "landing gate red -> 1" "$r" 1
-check "  no PR" "$(called pr-create)" 0
 green
 check "green on current main -> 0" "$(run)" 0
 check "  PR created" "$(called pr-create)" 1
@@ -115,7 +116,9 @@ check "  sentinel cleared" "$([ -e "$S/T-1.exit" ] && echo present || echo gone)
 check "  out-of-scope fix in the body" "$(grep -c '^- out-of-scope: src/x.rs E0004' "$S/T-1.pr-body.md")" 1
 check "  skip-schema-regen token in the body" "$(grep -c 'skip-schema-regen' "$S/T-1.pr-body.md")" 1
 green; rm "$S/T-1.cloud.verdict"; r=$(LOCAL_RC=0 run)
-check "local build with no Architect commit -> 0" "$r" 0
+check "local build with no Architect commit -> its gate goes out, 2" "$r" 2
+gated; r=$(run)
+check "  and its green gate lands it -> 0" "$r" 0
 check "  PR created" "$(called pr-create)" 1
 check "  body says it was a local build" "$(grep -c '^- local build: .*no Architect fix' "$S/T-1.pr-body.md")" 1
 check "  no out-of-scope or skip token" "$(grep -cE 'out-of-scope|skip-schema-regen' "$S/T-1.pr-body.md")" 0
@@ -130,15 +133,20 @@ check "  no second PR" "$(called pr-create)" 0
 check "  the draft got the real body" "$(called 'pr-edit pr edit task/T-1 --title Do the thing --body-file')" 1
 check "  marked ready" "$(called 'pr-ready pr ready task/T-1')" 1
 check "  verify status posted first" "$(head -n "$(grep -n '^pr-ready' "$CALLS" | cut -d: -f1)" "$CALLS" | grep -c '^status cargo')" 1
-green not-relevant; echo https://example/pr/1 > "$DIR/open-pr"; : > "$DIR/draft"
-r=$(GATE_RC=1 PRS="1 OPEN true" run)
-check "draft with a red landing gate -> 1" "$r" 1
-check "  left a draft" "$(called pr-ready)" 0
 rm -f "$DIR/draft"
 advance base.txt
 green regenerated; git -C "$PAPERCLIP_PROJECT" rev-parse origin/main~1 > "$S/T-1.base"
 r=$(CODE_MOVED=0 run)
-check "main moved past the cap -> 0" "$r" 0
+check "main moved past the cap -> the synced head's gate goes out, 2" "$r" 2
+check "  as a gate-only run" "$(called 'cv 0 offload T-1 task/T-1 T-9 gate$')" 1
+check "  no push status or PR yet" "$(called status)$(called pr-create)" 00
+check "  no sentinel left to land on" "$([ -e "$S/T-1.exit" ] && echo present || echo gone)" gone
+advance other.txt; H="$(git -C "$WT" rev-parse HEAD)"
+gated; r=$(run)
+check "  its green gate lands it -> 0, though main moved again" "$r" 0
+check "  on the head that was gated" "$(cat "$S/T-1.landed")" "$H"
+check "  what the build fixed is still in the body" "$(grep -c '^- out-of-scope: src/x.rs E0004' "$S/T-1.pr-body.md")" 1
+git -C "$WT" merge -q --no-edit origin/main
 check "  branch now contains main" "$(git -C "$WT" merge-base --is-ancestor origin/main HEAD && echo yes)" yes
 check "  cap flagged in the body" "$(grep -c 'freshness cap' "$S/T-1.pr-body.md")" 1
 check "  no skip token when schemas regenerated" "$(grep -c 'skip-schema-regen' "$S/T-1.pr-body.md")" 0
@@ -146,66 +154,37 @@ check "  no skip token on the merge head when schemas regenerated" "$(git -C "$W
 advance base.txt
 green proved-empty; git -C "$PAPERCLIP_PROJECT" rev-parse origin/main~1 > "$S/T-1.base"
 r=$(CODE_MOVED=0 run)
-check "main moved, schemas proved empty -> 0" "$r" 0
+check "main moved, schemas proved empty -> 2" "$r" 2
 check "  the sync merge is the head" "$(git -C "$WT" rev-list --parents -n1 HEAD | wc -w | tr -d ' ')" 3
 check "  the merge head carries the skip token" "$(git -C "$WT" log -1 --format=%B | grep -c 'skip-schema-regen')" 1
 
-echo "the pre-push hook is the gate where it is installed"
-mkdir -p "$DIR/hooks"
-# The stub names the command land.sh looks for: pixi run -e dev verify
-printf '#!/usr/bin/env bash\n# pixi run -e dev verify\nwhile read -r _ sha _ _; do echo "hook $sha" >> %s; done\n[ "${HOOK_RC:-0}" = 0 ] || { echo "pre-push: verification failed"; exit 1; }\n' \
-  "$CALLS" > "$DIR/hooks/pre-push"
-chmod +x "$DIR/hooks/pre-push"
-git -C "$WT" config core.hooksPath "$DIR/hooks"
+echo "nothing is checked here"
 newhead() { (cd "$WT" && echo "$RANDOM" >> work.txt && git commit -qam more); }
+mkdir -p "$DIR/hooks"
+printf '#!/usr/bin/env bash\necho hook >> %s; exit 1\n' "$CALLS" > "$DIR/hooks/pre-push"; chmod +x "$DIR/hooks/pre-push"
+git -C "$WT" config core.hooksPath "$DIR/hooks"
 newhead; green; echo https://example/pr/1 > "$DIR/open-pr"
 r=$(PRS="1 OPEN false" run)
-check "new head with a hook -> 0" "$r" 0
-check "  the hook ran on the head" "$(called "hook $(git -C "$WT" rev-parse HEAD)")" 1
-check "  the explicit gate did not" "$(called gate)" 0
-newhead; green
-r=$(HOOK_RC=1 run)
-check "hook red -> 1" "$r" 1
-check "  said it was the gate" "$(grep -c 'LANDING GATE FAILED' "$DIR/out")" 1
-check "  no PR" "$(called pr-create)" 0
-git -C "$WT" push -q --no-verify origin task/T-1
-green; echo https://example/pr/1 > "$DIR/open-pr"
-r=$(PRS="1 OPEN false" run)
-check "head already on origin -> explicit gate, 0" "$r" 0
-check "  the explicit gate ran" "$(called gate)" 1
-
-echo "a verdict that ran the landing gate stands in for it"
-newhead; green; echo 'cmd: PYTHONPATH=scripts bash scripts/verify.sh = 0' >> "$S/T-1.cloud.verdict"
-echo https://example/pr/1 > "$DIR/open-pr"
-r=$(HOOK_RC=1 PRS="1 OPEN false" run)
-check "cloud verify.sh = 0 -> 0 with a red local hook" "$r" 0
-check "  the hook did not run" "$(called "hook $(git -C "$WT" rev-parse HEAD)")" 0
-check "  the explicit gate did not run" "$(called gate)" 0
+check "a build that ran the gate lands -> 0" "$r" 0
+check "  the pre-push hook did not run" "$(called hook)" 0
 check "  the head is on origin" "$(git -C "$WT" ls-remote origin refs/heads/task/T-1 | cut -f1)" "$(git -C "$WT" rev-parse HEAD)"
-check "  status names the cloud gate" "$(grep -c '^status cargo .*landing gate: scripts/verify.sh green in the cloud verify' "$CALLS")" 1
-newhead; green; echo 'cmd: PYTHONPATH=scripts bash scripts/verify.sh = 1' >> "$S/T-1.cloud.verdict"
-r=$(PRS="1 OPEN false" run)
-check "cloud verify.sh not 0 -> the local hook gates" "$(called "hook $(git -C "$WT" rev-parse HEAD)")" 1
-advance base.txt
-newhead; green; echo 'cmd: PYTHONPATH=scripts bash scripts/verify.sh = 0' >> "$S/T-1.cloud.verdict"
-git -C "$PAPERCLIP_PROJECT" rev-parse origin/main~1 > "$S/T-1.base"
-r=$(CODE_MOVED=0 PRS="1 OPEN false" run)
-check "freshness cap -> the local hook gates despite the verdict" "$(called "hook $(git -C "$WT" rev-parse HEAD)")" 1
-advance base.txt
-newhead; green; echo 'cmd: PYTHONPATH=scripts bash scripts/verify.sh = 0' >> "$S/T-1.cloud.verdict"
-git -C "$PAPERCLIP_PROJECT" rev-parse origin/main~1 > "$S/T-1.base"; echo https://example/pr/1 > "$DIR/open-pr"
-r=$(CODE_MOVED=1 PRS="1 OPEN false" run)
-check "main moved, no interaction -> 0" "$r" 0
-check "  the local hook gates the synced head despite the verdict" "$(called "hook $(git -C "$WT" rev-parse HEAD)")" 1
-check "  status does not credit the cloud gate" "$(grep -c '^status cargo .*green in the cloud verify' "$CALLS")" 0
-
-echo "a local gate draws on the landing pool"
-stub gate "echo \"gate \$VERIFY_SEM_DIR \$VERIFY_SEM_SLOTS\" >> $CALLS"
-git -C "$WT" push -q --no-verify origin task/T-1
-green; echo https://example/pr/1 > "$DIR/open-pr"
-r=$(PRS="1 OPEN false" LAND_SEM_DIR=/x/land run)
-check "explicit gate sees the landing pool" "$(called 'gate /x/land 1')" 1
+check "  status names the cloud gate" "$(grep -c '^status cargo .*landing gate: scripts/verify.sh green in the cloud' "$CALLS")" 1
 git -C "$WT" config --unset core.hooksPath
+newhead; green; sed -i 's/verify.sh = 0/verify.sh = 1/' "$S/T-1.cloud.verdict"
+check "a build that did not pass the gate -> gate goes out, 2" "$(run)" 2
+advance base.txt; newhead; green; git -C "$PAPERCLIP_PROJECT" rev-parse origin/main~1 > "$S/T-1.base"
+r=$(CODE_MOVED=1 run)
+check "main moved, no interaction -> the synced head is gated too, 2" "$r" 2
+newhead; green; sed -i 's/verify.sh = 0/verify.sh = 1/' "$S/T-1.cloud.verdict"; : > "$S/T-1.cloud.main-repair"
+r=$(run); check "a main-repair's gate goes out as one" "$(called 'cv 0 offload T-1 task/T-1 T-9 gate repair')" 1
+newhead; green; sed -i 's/verify.sh = 0/verify.sh = 1/' "$S/T-1.cloud.verdict"
+r=$(CV_RC=1 run)
+check "gate refused by the lane -> 1" "$r" 1
+check "  no sentinel: the recorded pass is not this head's" "$([ -e "$S/T-1.exit" ] && echo present || echo gone)" gone
+green; gated FAIL 1; check "red gate -> 1" "$(run)" 1
+check "  no PR" "$(called pr-create)" 0
+green; gated PASS 1; check "a gate PASS with no green verify.sh -> 1" "$(run)" 1
+green; gated; newhead; check "a commit after the gate ran -> 1" "$(run)" 1
 
 echo "an op branch keeps its hand-written body and is marked ready"
 OPWT="$DIR/op-wt"
