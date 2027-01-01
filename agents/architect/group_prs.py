@@ -12,8 +12,8 @@ members' heads onto `main`. So the scripts that build, land and merge an `op/*`
 branch carry it unchanged, and merging it puts every member's head on `main`, on
 which GitHub marks each member's PR merged. It must therefore never be rebased: a
 rebase rewrites the members' commits, and their PRs would stay open. The launch and
-landing scripts refuse to resolve a group's conflict (branch-of.sh `is_group`), and
-this one dissolves it instead and groups its members again on the new `main`.
+landing scripts refuse to resolve a group's conflict (branch-of.sh `is_group`); this
+one merges `main` in, or lays the group anew without the PR that conflicts.
 
 WHAT GOES IN. The Dispatcher names the candidates (finished, reviewed, with no build
 out) in `.group-candidates.json`. Oldest first, a PR joins when it merges cleanly and
@@ -23,14 +23,28 @@ leaves when it is full, or when its oldest member has waited GROUP_WAIT_S. A can
 with nothing to join by then is built alone, and so at once is one that conflicts with
 `main` (its build resolves that) or whose green build `main` has not touched (it lands).
 
-WHEN IT FAILS. The group splits in half and both halves are built; a half of one is
-handed back to be built alone, where its own red result goes to the Architect as any
-other does. If both halves fail at one shared location, no member is to blame: `main`
-is. Both are dissolved, one member of each is built alone so the usual base-red
-record files a repair, and no group leaves until `main` moves in something a build reads.
+WHEN IT FAILS the group keeps its PR and its members. Taking it apart on the first
+red closed every open group over one break on `main`, with nothing wrong in any member.
 
-A member whose PR closes or whose head moves dissolves its group, because what was
-built is no longer what was reviewed.
+- `main` is to blame when the group fails where another group, or a build already
+  blamed on `main`, fails too (groups share no file), or was built on a `main` held as
+  red. It records the usual `.base-red` marker, which is what files the repair, and
+  waits for `main` to change in something a build reads. Then `main` is merged in and it
+  is built again; launch-gate.sh lets one build at a time try a red `main`.
+- Otherwise it goes back to the cloud lane, which is what fixes a failed build, in wide
+  scope so that the fix may be anywhere in the group.
+- After TRIES of those, the PR whose files the errors are in is taken out and built
+  alone, where its own red goes to the Architect as any other does. When the errors name
+  no one PR, half the group moves to a new one. The rest are built again in this PR.
+
+A member with new commits has them merged in, once the Dispatcher names that head as
+finished. A member that closes, or is being worked on again, is left out. Leaving one out
+lays the group anew on `main` and force-pushes it: a revert would leave the member's
+commits in the history, and GitHub would mark its PR merged. A fix pushed to the group's
+branch is kept and built.
+
+A group's PR is closed only when fewer than two PRs are left in it, or when it could not
+be sent to be built for GIVE_UP_S.
 
 Usage:  group_prs.py step          tend every group, then form new ones
         group_prs.py check <key>   0 when every member of `op-group-<n>` is still open
@@ -42,6 +56,7 @@ Files in the verify cache:
                                    lands or judges it
         <task>.group-wait          waiting to join one, since its mtime
         <task>.group-solo          the head to build alone
+        op-group-<n>.base-red      waits for `main`; line 1 is the `main` it was built on
 Exit:   0 done, 1 check failed, 2 usage or an unreadable origin.
 Env:    PAPERCLIP_PROJECT (required), XDG_CACHE_HOME, GROUP_SIZE (8), GROUP_MAX_OUT (4),
         GROUP_WAIT_S (2700), GROUP_GENERATED (path prefix, default assets/schemas/),
@@ -72,6 +87,11 @@ GENERATED = os.environ.get("GROUP_GENERATED", "assets/schemas/")
 #: A watcher records its pid within seconds; past this a launch with none has died.
 WATCHER_GRACE_S = 600
 LAND_TRIES = 3
+#: Builds a group gets to fix its own failure, and waits it gets for `main`, before a PR leaves it.
+TRIES = 2
+#: As launch-gate.sh's PROBE_MAX_WAIT: a wrong blame must not hold a group for good.
+MAIN_WAIT_S = 21600
+GIVE_UP_S = 21600
 SRC_LOC = re.compile(r"[\w./-]+\.rs:\d+")
 
 
@@ -235,44 +255,57 @@ def body_of(group: dict) -> str:
         f"Merging this PR merges each of these:\n\n{listed}\n\n"
         "Each was reviewed on its own PR. They share no file except generated ones, and this "
         "branch is their merge onto `main`, built once.\n\n"
-        "To leave one out, close its PR: the group is taken apart and the rest are grouped again.\n"
+        "To leave one out, close its PR: the rest are built again here.\n"
     )
 
 
-def launch(state: dict, members: list[dict], tip: str, files: set[str], split_of: int | None = None) -> None:
+def launch(state: dict, members: list[dict], tip: str, files: set[str]) -> None:
     group = {"n": state["next"], "members": members, "files": sorted(files), "status": "building",
-             "split_of": split_of, "retried": False, "land_tries": 0}
+             "errors": [], "fixes": 0, "waits": 0, "wide": False, "land_tries": 0, "sent": time.time()}
     state["next"] += 1
     save(state)  # first: a number used once is never used again, whatever fails below
     key, branch = key_of(group), branch_of(group)
-    worktree = WORKTREES / key
     WORKTREES.mkdir(parents=True, exist_ok=True)
     try:
-        git("worktree", "add", "-q", "-b", branch, str(worktree), tip)
+        git("worktree", "add", "-q", "-b", branch, str(WORKTREES / key), tip)
         git("push", "--no-verify", "-q", "-u", "origin", branch)
         url = gh("pr", "create", "--draft", "--base", "main", "--head", branch,
                  "--title", title_of(group), "--body", body_of(group))
         group["pr"] = int(url.rstrip("/").rsplit("/", 1)[-1])
-        state["groups"].append(group)
-        for m in members:
-            mark(m["task"], "grouped").write_text(key + "\n")
-            mark(m["task"], "group-wait").unlink(missing_ok=True)
-        save(state)
-        done = run(tool("RELAUNCH", "relaunch-verify.sh"), key, key, "launch")
-        if done.returncode:
-            raise RuntimeError((done.stdout.strip().splitlines() or ["relaunch-verify.sh failed"])[-1])
     except (RuntimeError, ValueError) as exc:
-        dissolve(state, group, f"it could not be launched ({exc})")
+        dissolve(state, group, f"its PR could not be opened ({exc})")
         return
-    say(f"{key}: launched as #{group['pr']} with " + ", ".join(f"#{m['pr']}" for m in members))
+    state["groups"].append(group)
+    for m in members:
+        mark(m["task"], "grouped").write_text(key + "\n")
+        mark(m["task"], "group-wait").unlink(missing_ok=True)
+    save(state)
+    say(f"{key}: opened as #{group['pr']} with " + ", ".join(f"#{m['pr']}" for m in members))
+    start(state, group, "launch")
+
+
+def start(state: dict, group: dict, mode: str) -> None:
+    """Send the group's branch to be built. A refusal is tried again at each step."""
+    key = key_of(group)
+    done = run(tool("RELAUNCH", "relaunch-verify.sh"), key, key, mode, CLOUD_VERIFY_WIDE="1" if group["wide"] else "")
+    if done.returncode == 0:
+        group.update(status="building", sent=time.time())
+        group.pop("refused", None)
+        save(state)
+        return
+    said = (done.stdout.strip().splitlines() or ["relaunch-verify.sh failed"])[-1]
+    say(f"{key}: not sent to be built ({said})")
+    group["status"] = "unsent"
+    if time.time() - group.setdefault("refused", time.time()) > GIVE_UP_S:
+        dissolve(state, group, f"it could not be sent to be built ({said})")
+        return
+    save(state)
 
 
 def clean_up(state: dict, group: dict) -> None:
     """Forget a finished group and remove what this script made for it."""
     key, branch = key_of(group), branch_of(group)
-    for m in group["members"]:
-        if read(mark(m["task"], "grouped")) == key:
-            mark(m["task"], "grouped").unlink(missing_ok=True)
+    release(group, group["members"])
     if group in state["groups"]:
         state["groups"].remove(group)
     save(state)
@@ -283,18 +316,30 @@ def clean_up(state: dict, group: dict) -> None:
         f.unlink(missing_ok=True)
 
 
+def release(group: dict, members: list[dict]) -> None:
+    """Let `members` be built by something other than this group."""
+    for m in members:
+        if read(mark(m["task"], "grouped")) == key_of(group):
+            mark(m["task"], "grouped").unlink(missing_ok=True)
+
+
 def dissolve(state: dict, group: dict, why: str, solo: list[dict] = ()) -> None:
     """Take a group apart. `solo` members are built alone next; the rest can be grouped again."""
     say(f"{key_of(group)}: taken apart, {why}")
     run(tool("REAP", "reap-verify.sh"), key_of(group), "verify-done")
     if group.get("pr") and group["status"] != "closed":
-        try:
-            gh("pr", "close", str(group["pr"]), "--comment", f"Taken apart: {why}.")
-        except RuntimeError as exc:
-            say(f"{key_of(group)}: #{group['pr']} not closed ({exc})")
+        on_pr(group, "close", "--comment", f"Taken apart: {why}.")
     clean_up(state, group)
     for m in solo:
         alone(m)
+
+
+def on_pr(group: dict, what: str, *args: str) -> None:
+    """A `gh pr` write whose failure changes nothing about what is built."""
+    try:
+        gh("pr", what, str(group["pr"]), *args)
+    except RuntimeError as exc:
+        say(f"{key_of(group)}: {exc}")
 
 
 def alone(member: dict) -> None:
@@ -327,45 +372,166 @@ def watched(key: str) -> bool:
         return False
 
 
-def main_is_red() -> bool:
-    return (STATE / ".main-red").exists()
+def contains(old: str, new: str) -> bool:
+    return git_ok("merge-base", "--is-ancestor", old, new)
 
 
-def split(state: dict, group: dict, main: str) -> None:
-    """Build a failed group's halves, or settle that `main` failed and not its members."""
-    key, members = key_of(group), group["members"]
-    verdict = read(STATE / f"{key}.cloud.verdict")
-    errors = set(SRC_LOC.findall(verdict.split("--- errors ---", 1)[-1])) if "--- errors ---" in verdict else set()
-    parent = group["split_of"]
-    if main_is_red():
-        dissolve(state, group, "main is red, so its failure says nothing about its members")
-        return
-    if parent is not None:
-        sibling = state["reds"].pop(str(parent), None)
-        if sibling and errors & set(sibling["errors"]):
-            state["red_main"] = main
-            where = sorted(errors & set(sibling["errors"]))[0]
-            dissolve(state, group, f"both halves failed at `{where}`, so main is broken there", solo=members[:1])
-            # The sibling was already split on its own result; its halves would fail there too.
-            for other in [g for g in state["groups"] if g["split_of"] == sibling["n"]]:
-                dissolve(state, other, f"main is broken at `{where}`", solo=other["members"][:1])
+def tip_of(group: dict) -> str:
+    """The group's newest commit, with anything pushed to its branch from elsewhere."""
+    theirs = git("rev-parse", f"refs/remotes/origin/{branch_of(group)}")
+    if group["status"] == "building" and not mark(key_of(group), "exit").exists():
+        return theirs  # its worktree may hold commits of the running build that nobody accepted
+    ours = git("rev-parse", f"refs/heads/{branch_of(group)}")
+    if contains(theirs, ours):
+        return ours
+    if contains(ours, theirs):
+        return theirs
+    both = merge(ours, theirs, f"Merge what was pushed to {branch_of(group)}")
+    if both is None:
+        raise RuntimeError(f"commits pushed to {branch_of(group)} conflict with its build's fixes")
+    return both
+
+
+def send(state: dict, group: dict, main: str, wide: bool = False, tip: str | None = None, **change: object) -> None:
+    """Build a group again in the same PR, on `tip` (its own newest commit) with `main` merged in.
+
+    `change` is what else becomes true of the group, once its branch on origin is at `tip`.
+    """
+    key, worktree = key_of(group), WORKTREES / key_of(group)
+    tip = tip or tip_of(group)
+    if not contains(main, tip):
+        merged = merge(tip, main, f"Merge main into {branch_of(group)}")
+        if merged is None:
+            remake(state, group, main, group["members"], "it conflicts with main")
             return
-        state["reds"][str(parent)] = {"n": group["n"], "errors": sorted(errors)}
+        tip = merged
+    if watched(key):
+        run(tool("REAP", "reap-verify.sh"), key, "verify-done")
+    if group["status"] == "ready":
+        on_pr(group, "ready", "--undo")
+        on_pr(group, "edit", "--title", title_of(group), "--body", body_of(group))  # without land.sh's "green"
+    if not worktree.is_dir():
+        git("worktree", "prune")
+        git("worktree", "add", "-q", str(worktree), branch_of(group))
+    if run("git", "reset", "-q", "--hard", tip, cwd=worktree).returncode:
+        raise RuntimeError(f"{worktree} could not be put on {tip[:9]}")
+    # Force: a group laid anew drops commits. Leased on what this step fetched.
+    git("push", "--no-verify", "-q", "--force-with-lease", "origin", f"{tip}:refs/heads/{branch_of(group)}")
+    group.update(change, status="unsent", wide=wide)
+    save(state)  # a step killed from here on sends it at the next one
+    start(state, group, "retry")
+
+
+def merged_in(group: dict, members: list[dict], main: str, taken: set[str]) -> tuple[str | None, set[str]]:
+    """(the group's tip with its members' new commits merged in, all their files).
+
+    No tip when the group has to be laid anew: a member left it or rewrote its branch, or
+    the new commits conflict or reach a file another PR holds."""
+    was = {m["pr"]: m["head"] for m in group["members"]}
+    new = [m for m in members if m["head"] != was[m["pr"]]]
+    files: set[str] = set()
+    for m in members:
+        mine = files_of(main, m["head"])
+        if mine & (files | taken):
+            return None, set()
+        files |= mine
+    if len(members) < len(was) or not new or not all(contains(was[m["pr"]], m["head"]) for m in new):
+        return None, set()
+    tip: str | None = tip_of(group)
+    for head, name in [*((m["head"], f"task/{m['task']} (#{m['pr']})") for m in new), (main, "main")]:
+        if tip and not contains(head, tip):
+            tip = merge(tip, head, f"Merge {name} into {branch_of(group)}")
+    return tip, files
+
+
+def remake(state: dict, group: dict, main: str, members: list[dict], why: str) -> None:
+    """Build a group again with `members`, in the same PR. Whoever no longer fits is released."""
+    key = key_of(group)
+    taken = {f for g in state["groups"] if g is not group for f in g["files"]}
+    tip, files = merged_in(group, members, main, taken)
+    if tip is None:
+        members, tip, files = pick(members, main, taken, len(members))
+    if len(members) < 2:
+        dissolve(state, group, f"{why}, and fewer than two PRs are left in it")
+        return
+    kept = {m["pr"] for m in members}
+    out = [m for m in group["members"] if m["pr"] not in kept]
+    say(f"{key}: built again, {why}" + "".join(f"; #{m['pr']} is left out" for m in out))
+    send(state, group, main, tip=tip, members=members, files=sorted(files), errors=[], fixes=0, waits=0, land_tries=0)
+    release(group, out)
+    if group in state["groups"]:
+        on_pr(group, "edit", "--title", title_of(group), "--body", body_of(group))
+        on_pr(group, "comment", "--body", f"Built again: {why}." + "".join(f" #{m['pr']} is left out." for m in out))
+
+
+def errors_in(key: str) -> list[str]:
+    """Where a red build failed, as `file.rs:line`."""
+    return sorted(set(SRC_LOC.findall(read(STATE / f"{key}.cloud.verdict").partition("--- errors ---")[2])))
+
+
+def main_broke(state: dict, group: dict, base: str) -> bool:
+    """Whether `main` failed and not the group; if so, each group that shows it waits for `main`."""
+    key, mine = key_of(group), set(group["errors"])
+    agree = [g for g in state["groups"] if g is not group and mine & set(g["errors"])]
+    known = {loc for f in STATE.glob("*.base-red") if f.name != f"{key}.base-red" for loc in SRC_LOC.findall(read(f))}
+    shared = mine & known.union(*(g["errors"] for g in agree))
+    red = read(STATE / ".main-red")
+    if not shared and (not red or code_moved(red, base)):
+        return False
+    lines = "\n".join(sorted(shared or mine))
+    for g in [group, *(g for g in agree if not mark(key_of(g), "base-red").exists())]:
+        built_on = read(mark(key_of(g), "base")) or base
+        mark(key_of(g), "base-red").write_text(f"{built_on}\n{key_of(g)}\n{lines}\n")
+    say(f"{key}: waits for main, which is broken" + (f" at `{min(shared)}`" if shared else ""))
+    return True
+
+
+def failed(state: dict, group: dict, main: str, code: str) -> None:
+    """Act on a result that cannot land: wait for `main`, fix it, or take out the PR at fault."""
+    key = key_of(group)
+    if code == "1":
+        marker, exit_file = mark(key, "base-red"), mark(key, "exit")
+        if marker.exists() and marker.stat().st_mtime_ns >= exit_file.stat().st_mtime_ns:
+            if code_moved(read(marker).split("\n")[0], main) or time.time() - marker.stat().st_mtime > MAIN_WAIT_S:
+                say(f"{key}: built again with main as it is now")
+                send(state, group, main)
+            return
+        group["errors"] = errors_in(key)
+        if group["waits"] < TRIES and main_broke(state, group, read(mark(key, "base")) or main):
+            group["waits"] += 1
+            return
+    if group["fixes"] < TRIES:
+        group["fixes"] += 1
+        say(f"{key}: result {code}, sent back to be fixed ({group['fixes']} of {TRIES})")
+        send(state, group, main, wide=code == "1" or group["wide"])
+        return
+    take_out(state, group, main)
+
+
+def take_out(state: dict, group: dict, main: str) -> None:
+    """Part a group that stays red from the PR at fault, or from half of itself when that is unknown."""
+    members, named = group["members"], {e.rsplit(":", 1)[0] for e in group["errors"]}
+    bad = [m for m in members if any(n == f or n.endswith(f"/{f}") for n in named for f in files_of(main, m["head"]))]
+    if bad and len(bad) < len(members):
+        remake(state, group, main, [m for m in members if m not in bad], "it stayed red in the PR left out")
+        for m in bad:
+            alone(m)
+        return
     half = (len(members) + 1) // 2
     halves = [members[:half], members[half:]]
-    dissolve(state, group, "its build failed; its halves are built next",
-             solo=[h[0] for h in halves if len(h) == 1])
+    remake(state, group, main, halves[0], "it stayed red, so half of it is built apart")
     for h in halves:
         if len(h) == 1:
-            continue
-        kept, tip, files = pick(h, main, set(), len(h))
+            alone(h[0])
+    if len(halves[1]) > 1:
+        taken = {f for g in state["groups"] for f in g["files"]}
+        kept, tip, files = pick(halves[1], main, taken, len(halves[1]))
         if len(kept) > 1:
-            launch(state, kept, tip, files, split_of=group["n"])
-        elif kept:
-            alone(kept[0])
+            launch(state, kept, tip, files)
 
 
-def tend(state: dict, group: dict, main: str, prs: dict[int, dict]) -> None:
+def tend(state: dict, group: dict, main: str, prs: dict[int, dict], finished: dict[int, str]) -> None:
+    """`finished` is the head of each PR the Dispatcher names as ready to be built."""
     key = key_of(group)
     own = prs.get(group["pr"]) or view(group["pr"])
     if own["state"] == "MERGED":
@@ -379,44 +545,53 @@ def tend(state: dict, group: dict, main: str, prs: dict[int, dict]) -> None:
         return
     why = moved(group, prs)
     if why:
-        dissolve(state, group, why)
+        now = {m["pr"]: prs.get(m["pr"], {}).get("headRefOid") for m in group["members"]}
+        remake(state, group, main, [{**m, "head": now[m["pr"]]} for m in group["members"]
+                                    if now[m["pr"]] in (m["head"], finished.get(m["pr"], m["head"]))], why)
+        return
+    if group["status"] == "unsent":
+        send(state, group, main, group["wide"])
+        return
+    if not contains(f"refs/remotes/origin/{branch_of(group)}", f"refs/heads/{branch_of(group)}"):
+        say(f"{key}: built again with what was pushed to its branch")
+        send(state, group, main, errors=[], fixes=0, waits=0)
         return
     if group["status"] == "ready":
         if own.get("mergeable") == "CONFLICTING":
-            dissolve(state, group, "it conflicts with main")
+            say(f"{key}: conflicts with main, which is merged in")
+            send(state, group, main)
         return
     code = read(STATE / f"{key}.exit")
     if not code:
         launched = STATE / f"{key}.cloud.launched"
-        if not watched(key) and launched.exists() and time.time() - launched.stat().st_mtime > WATCHER_GRACE_S:
-            run(tool("CV", "cloud-verify.sh"), "resume", key, key, cwd=WORKTREES / key)
-            say(f"{key}: resumed its dead watcher")
-        return
-    if code == "0":
-        land(state, group)
-    elif code == "1":
-        split(state, group, main)
-    elif not group["retried"]:
-        group["retried"] = True
-        save(state)
-        done = run(tool("RELAUNCH", "relaunch-verify.sh"), key, key, "retry")
-        say(f"{key}: result {code}, sent again (exit {done.returncode})")
+        since = max(group["sent"], launched.stat().st_mtime if launched.exists() else 0)
+        if not watched(key) and time.time() - since > WATCHER_GRACE_S:
+            # 4: that launch is over and will never report. None on record: it died in the queue.
+            if launched.exists() and run(tool("CV", "cloud-verify.sh"), "resume", key, key,
+                                         cwd=WORKTREES / key).returncode != 4:
+                say(f"{key}: resumed its dead watcher")
+            else:
+                say(f"{key}: its build died unreported, sent again")
+                send(state, group, main, group["wide"])
+    elif code == "0":
+        mark(key, "base-red").unlink(missing_ok=True)
+        group.update(errors=[], fixes=0, waits=0)
+        land(state, group, main)
     else:
-        # Twice without a judgement. Split, so one member the build cannot handle does
-        # not hold the others.
-        split(state, group, main)
+        failed(state, group, main, code)
 
 
-def land(state: dict, group: dict) -> None:
+def land(state: dict, group: dict, main: str) -> None:
     done = run(tool("LAND", "land.sh"), key_of(group), key_of(group), title_of(group))
     said = (done.stdout.strip().splitlines() or ["land.sh said nothing"])[-1]
     say(f"{key_of(group)}: {said}")
     if done.returncode == 0:
-        group["status"] = "ready"
+        group.update(status="ready", land_tries=0)
     elif done.returncode != 2:
         group["land_tries"] += 1
         if "conflicts with origin/main" in said or group["land_tries"] >= LAND_TRIES:
-            dissolve(state, group, f"it could not land ({said})")
+            group["land_tries"] = 0
+            send(state, group, main)
             return
     save(state)
 
@@ -439,10 +614,7 @@ def goes_alone(cand: dict, main: str) -> bool:
 
 
 def form(state: dict, cands: list[dict], main: str) -> None:
-    if state.get("red_main") and not code_moved(state["red_main"], main):
-        return
-    state.pop("red_main", None)
-    if main_is_red():
+    if (STATE / ".main-red").exists() or any(STATE.glob("op-group-*.base-red")):
         return
     waiting = []
     for cand in sorted(cands, key=lambda c: c["pr"]):
@@ -484,7 +656,8 @@ def load() -> dict:
         state = json.loads((STATE / "groups.json").read_text())
     except FileNotFoundError:
         state = {}
-    return {"next": 1, "groups": [], "reds": {}, **state}
+    fresh = {"errors": [], "fixes": 0, "waits": 0, "wide": False, "land_tries": 0, "sent": 0}
+    return {"next": state.get("next", 1), "groups": [{**fresh, **g} for g in state.get("groups", [])]}
 
 
 def save(state: dict) -> None:
@@ -508,17 +681,17 @@ def step() -> int:
         state = load()
         prs = {p["number"]: p for p in json.loads(
             gh("pr", "list", "--state", "open", "--limit", "500", "--json", "number,state,headRefOid,mergeable"))}
+        candidates = [c for c in json.loads(read(STATE / ".group-candidates.json") or "[]")
+                      if prs.get(c["pr"], {}).get("headRefOid") == c["head"]]
+        for group in state["groups"]:
+            if read(mark(key_of(group), "exit")) == "1":
+                group["errors"] = errors_in(key_of(group))  # all first: each is judged by the others'
         for group in list(state["groups"]):
-            if group not in state["groups"]:
-                continue  # taken apart with its sibling
             try:
-                tend(state, group, main, prs)
-            except RuntimeError as exc:
+                tend(state, group, main, prs, {c["pr"]: c["head"] for c in candidates})
+            except (RuntimeError, OSError) as exc:
                 say(f"{key_of(group)}: left for the next step ({exc})")
-        open_halves = {str(g["split_of"]) for g in state["groups"]}
-        state["reds"] = {parent: red for parent, red in state["reds"].items() if parent in open_halves}
-        candidates = json.loads(read(STATE / ".group-candidates.json") or "[]")
-        form(state, [c for c in candidates if prs.get(c["pr"], {}).get("headRefOid") == c["head"]], main)
+        form(state, candidates, main)
         save(state)
     return 0
 
@@ -533,7 +706,8 @@ def check(key: str) -> int:
 def status() -> int:
     groups = load()["groups"]
     for g in groups:
-        print(f"{key_of(g)}  #{g['pr']}  {g['status']:8}  " + " ".join(f"#{m['pr']}" for m in g["members"]))
+        doing = "waits for main" if mark(key_of(g), "base-red").exists() else g["status"]
+        print(f"{key_of(g)}  #{g['pr']}  {doing:14}  " + " ".join(f"#{m['pr']}" for m in g["members"]))
     print(f"{len(groups)} group(s), {len(list(STATE.glob('*.group-wait')))} PR(s) waiting")
     return 0
 

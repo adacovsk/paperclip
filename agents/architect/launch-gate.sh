@@ -28,6 +28,8 @@
 # NEVER HELD FOR A RED MAIN: a main-repair, which is the way out of it, and an
 # `op-*` branch, which the operator started by hand. Their passes prove nothing
 # about `main` either, since they may carry the fix. The usage limit holds both.
+# A group (`op-group-<n>`, group_prs.py) is neither: it is ordinary PRs built
+# together, and when every PR waits in one, only a group can show `main` is fixed.
 #
 # Usage:  launch-gate.sh check <task>           0 launch now; 3 hold, reason on stdout
 #         launch-gate.sh passed <task> <base>   a verify of <task> passed on <base>
@@ -54,6 +56,7 @@ WATCHER_GRACE="${LAUNCH_GATE_WATCHER_GRACE:-600}"
 FETCH_EVERY="${LAUNCH_GATE_FETCH_EVERY:-240}"
 now="${LAUNCH_GATE_NOW:-$(date +%s)}"
 
+. "$HERE/branch-of.sh"
 hold() { echo "$*"; exit 3; }
 mtime() { stat -c %Y "$1" 2>/dev/null || echo 0; }
 contains() { [ "$1" = "$2" ] || git merge-base --is-ancestor "$1" "$2" 2>/dev/null; }  # <sha> <later sha>
@@ -63,7 +66,10 @@ when() { date -d "@$1" '+%a %H:%M'; }
 watched() { local pid; pid="$(cat "$S/$1.pid" 2>/dev/null)"; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
 
 # Exempt from the red-main hold, and no evidence about main when they pass.
-own_errand() { case "$1" in op-*) return 0 ;; esac; [ -f "$S/$1.cloud.main-repair" ]; }
+own_errand() {
+  case "$1" in op-*) is_group "$1" || return 0 ;; esac
+  [ -f "$S/$1.cloud.main-repair" ]
+}
 
 # Whether main's move from $1 to $2 can change a build. A docs-only merge cannot,
 # and the roadmap merges several times an hour. An unknown sha reads as a move.
