@@ -86,7 +86,8 @@ fi
 # build's) is sent out for a gate-only run, and this script runs again on its result.
 # `.cloud.built-verdict` and `.cloud.built-note` carry what the build established across
 # that run; `gated` is the gate's own PASS on exactly this head.
-covers_gate() { grep -qE '^cmd: .*scripts/verify\.sh( .*)? = 0$' <<< "$1"; }
+# The last run counts, as in cloud-verify.sh's gate_green.
+covers_gate() { grep -E '^cmd: .*scripts/verify\.sh( .*)? = [0-9]+$' <<< "$1" | tail -1 | grep -E ' = 0$' >/dev/null; }
 gated=""
 if [ -e "$S/$task.cloud.gate" ]; then
   covers_gate "$verdict" || model "the gate-only verdict does not record scripts/verify.sh green"

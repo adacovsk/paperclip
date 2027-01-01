@@ -137,7 +137,8 @@ RESOLVE_EFFORT="${CLOUD_VERIFY_RESOLVE_EFFORT:-$EFFORT}"
 # That is a limit on how many are up, not on how fast they start, so spacing
 # launches out does not avoid it: a session outlasts many spacings. A launch
 # therefore waits in the queue until fewer than MAX_LIVE sessions are connected.
-# The number is not published; 32 is the most ever seen up together. A session
+# The number is not published. Launches are refused with about 30 up, so 28 leaves
+# room for sessions started elsewhere. A session
 # refused all the same (another machine took the slot, or the limit is lower)
 # goes back to the queue and is not counted against START_RETRIES: a full
 # account says nothing about the task, and counting it turned a busy hour into
@@ -146,7 +147,7 @@ RESOLVE_EFFORT="${CLOUD_VERIFY_RESOLVE_EFFORT:-$EFFORT}"
 START_RETRIES="${CLOUD_VERIFY_START_RETRIES:-3}"
 START_BACKOFF="${CLOUD_VERIFY_START_BACKOFF:-300}"
 LAUNCH_SPACING="${CLOUD_VERIFY_LAUNCH_SPACING:-90}"
-MAX_LIVE="${CLOUD_VERIFY_MAX_LIVE:-32}"
+MAX_LIVE="${CLOUD_VERIFY_MAX_LIVE:-28}"
 SLOT_POLL="${CLOUD_VERIFY_SLOT_POLL:-30}"
 
 . "$(dirname "$0")/branch-of.sh"
@@ -230,7 +231,7 @@ rebased-onto: <\$BASE>"
 A PREVIOUS ATTEMPT AT THIS EXACT COMMIT WAS DISCARDED by the acceptance check
 on the other side, for this reason: ${prior}
 Produce work that does not trip it again. If the reason is the guard suite,
-run step 4 exactly as written and treat any non-zero exit as unfinished.
+run steps 1b and 4 exactly as written and treat any non-zero exit as unfinished.
 "
   fi
   cat <<PROMPT
@@ -247,6 +248,18 @@ settings. Your commits are inspected before anything uses them, and work that
 breaks these rules is discarded.
 
 ${sync_text}
+
+1b. GUARDS FIRST. They take minutes and the compile takes most of an hour, so run
+   them before any cargo command, on the tree step 1 left. First the setup hook:
+     bash .claude/hooks/session-start.sh
+   The one that ran at startup came from the branch as launched, and an old one
+   keeps a Pillow and numpy newer than the pins, so the asset build redraws files
+   nobody touched and the guards fail for nothing. Then:
+     PYTHONPATH=scripts bash scripts/verify.sh
+   Fix what it flags in the task's files, commit, re-run; this uses no fix round
+   of step 3. Leave a schema_regen failure for step 2, which regenerates the
+   schemas. If it is red for anything else you may not fix, skip every cargo
+   command: go to step 6 with result: FAIL.
 
 2. Gate commands, in this order. Record each exit status.
      cargo clippy --all-targets -- -D warnings -A dead-code
@@ -313,13 +326,10 @@ ${sync_text}
    'fix: <what>' with a 'Stage: architect' line. Still red after ${cap} rounds
    -> result: FAIL.
 
-4. Non-Rust guards. First, on the tree you now have, run the setup hook again:
-     bash .claude/hooks/session-start.sh
-   The one that ran at startup came from the branch as launched, and an old one
-   keeps a Pillow and numpy newer than the pins, so the asset build redraws files
-   nobody touched and the guards fail for nothing. Then:
+4. If any commit was made since verify.sh last exited 0, or it has not yet, run it
+   again:
      PYTHONPATH=scripts bash scripts/verify.sh
-   Fix what it flags in the task's files, commit, re-run. Same limits.
+   Fix what it flags in the task's files, commit, re-run. Same limits as step 3.
 
 5. LAST: if any commit since your last step-2 run touched a .rs file (a step-4
    fix), run step 2 again, so the schemas and the tests you report are the
@@ -337,16 +347,16 @@ result: PASS | FAIL | SUPERSEDED | INCONCLUSIVE
 superseded-by: <sha>                  (SUPERSEDED only)
 fixes: <rounds used in step 3>
 schemas: not-relevant | regenerated | proved-empty
-guards: <exit status of step 4>
+guards: <exit status of the last verify.sh run>
 out-of-scope: <path> <code> <identifier> -- <compiler message>
                                       (one line per file and identifier you fixed
                                        outside the task's files; none -> omit)
-cmd: <command> = <exit status>        (one line per command you ran)
+cmd: <command> = <exit status>        (one line per command you ran, in order)
 --- errors ---
 <empty on PASS; otherwise the full compiler/guard output with file:line>
 
-   result is PASS only if every step-2 gate and step 4 exited 0 and step 5 did
-   not fail.
+   result is PASS only if every step-2 gate and the last verify.sh run exited 0
+   and step 5 did not fail.
 
 7. Publish — your commits plus the verdict, to ${ref} and nowhere else:
      git commit --allow-empty -F <file>
@@ -398,7 +408,8 @@ PROMPT
 }
 
 # Whether a verdict records the project's landing gate at exit 0.
-gate_green() { grep -qE '^cmd: .*scripts/verify\.sh( .*)? = 0$' <<< "$1"; }
+# The last run counts: the guards run first and again after any fix.
+gate_green() { grep -E '^cmd: .*scripts/verify\.sh( .*)? = [0-9]+$' <<< "$1" | tail -1 | grep -E ' = 0$' >/dev/null; }
 
 cmd_launch() {
   local task="${1:?task id}" branch="${2:?branch}"
@@ -871,6 +882,12 @@ check_main_repair_edit() {
   echo "undeclared"; return 1
 }
 
+# Whether line $1 is in list $2. A here-string, not `printf | grep -q`: grep exits at
+# the first match, printf dies of SIGPIPE once the list outgrows a pipe buffer, and
+# pipefail reads that as "no match". A resolve's list holds every file main split the
+# task's files into, so finished work was refused for touching the task's own files.
+in_list() { grep -qxF -- "$1" <<< "$2"; }
+
 reject() {
   printf '%s\n' "$1" > "$STATE_DIR/$TASK.cloud.rejected"
   cp -f "$STATE_DIR/$TASK.cloud.launched-head" "$STATE_DIR/$TASK.cloud.rejected-head" 2>/dev/null || true
@@ -893,6 +910,7 @@ reject() {
 # (base..launched head) stays the definition of "the task's files", so a
 # resolution cannot widen the task by resolving into files it never touched.
 accept_cloud_work() {
+  # See in_list: never `printf ... | grep -q` on a file list here.
   TASK="$1"
   local ref lease base work f bad resolve=0 from onto=""
   ref="$(cat "$STATE_DIR/$TASK.cloud.ref")"
@@ -933,6 +951,8 @@ accept_cloud_work() {
   # regenerated schema, or a declared out-of-scope fix the task's own diff
   # forced (`check_out_of_scope`).
   task_files="$(git diff --name-only "$base" "$lease")"
+  local task_records=""
+  [ "$resolve" = 0 ] || task_records="$(python3 "$(dirname "$0")/changed-records.py" "$base" "$lease")"
   # A resolve ports the task onto main, and main may have moved the task's
   # files since (one layout change moved every data file under a new root).
   # The port then edits the file at main's path, which the task's original
@@ -965,9 +985,9 @@ accept_cloud_work() {
     while IFS=$'\t' read -r status old new; do
       case "$status" in
         COMMIT) flush_split ;;
-        R*) printf '%s\n' "$task_files" | grep -qxF -- "$old" \
+        R*) in_list "$old" "$task_files" \
               && task_files="$task_files"$'\n'"$new" && split_dirs="$split_dirs"$'\n'"$(dirname -- "$new")" ;;
-        D) printf '%s\n' "$task_files" | grep -qxF -- "$old" && split_dirs="$split_dirs"$'\n'"$(dirname -- "$old")" ;;
+        D) in_list "$old" "$task_files" && split_dirs="$split_dirs"$'\n'"$(dirname -- "$old")" ;;
         A) added="$added"$'\n'"$old" ;;
       esac
     done < <(git log --reverse -M --name-status --diff-filter=RDA --format=tformat:COMMIT "$base..$from")
@@ -979,7 +999,11 @@ accept_cloud_work() {
   while IFS= read -r f; do
     [ -z "$f" ] && continue
     case "$f" in assets/schemas/*) continue ;; esac
-    printf '%s\n' "$task_files" | grep -qxF -- "$f" && continue
+    in_list "$f" "$task_files" && continue
+    # A record the task changed, in the file main keeps that record in.
+    case "$f" in assets/packs/*/data/*/*/*.json)
+      in_list "${f#assets/packs/*/data/}" "$task_records" && continue ;;
+    esac
     if [ "$repair" = 1 ]; then
       why="$(check_main_repair_edit "$f" "$from" "$body")" || bad="$bad $f ($why)"
       continue
@@ -995,7 +1019,7 @@ accept_cloud_work() {
   bad=""
   while IFS= read -r f; do
     [ -z "$f" ] && continue
-    git diff --name-only "$lease" "$work" | grep -qxF -- "$f" && bad="$bad $f"
+    in_list "$f" "$(git diff --name-only "$lease" "$work")" && bad="$bad $f"
   done < <(git status --porcelain | cut -c4-)
   [ -z "$bad" ] || reject "uncommitted edits to files the cloud commits change:$bad"
 

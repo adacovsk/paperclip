@@ -405,6 +405,7 @@ launched() { "$CV" launch "$1" "task/$1" >/dev/null 2>&1; cat "$DIR/launch.cmd";
 rm -f "$CLOUD_VERIFY_DIR"/AA-16.cloud.*
 P="$(launched AA-16)"
 check "plain verify forbids rebasing"      "$(printf '%s' "$P" | grep -c 'Do NOT rebase or merge')" 1
+check "the guards run before the first cargo gate" "$(printf '%s' "$P" | grep -oE 'GUARDS FIRST|Gate commands' | paste -sd,)" "GUARDS FIRST,Gate commands"
 check "plain verify runs at low effort"    "$(printf '%s' "$P" | grep -c -- '--effort low')" 1
 check "plain verify names its model"       "$(printf '%s' "$P" | grep -c -- '--model claude-sonnet-5-6 --effort low --cloud')" 1
 : > "$CLOUD_VERIFY_DIR/AA-16.cloud.resolve"
@@ -562,6 +563,9 @@ check "rollback keeps unrelated edit" "$(tail -1 "$R/src/b.rs")" reseeded
 check "rollback returns to launched head" "$(g rev-parse HEAD)" "$LEASE"
 
 echo "a gate-only run:"
+setup AA-37; commit src/a.rs "fn fixed() {}" fix; publish AA-37
+echo "cmd: PYTHONPATH=scripts bash scripts/verify.sh = 1" >> "$CLOUD_VERIFY_DIR/AA-37.cloud.verdict"
+accept AA-37;                                   check "guards green first and red last -> rejected" "$?" 1
 setup AA-35; : > "$CLOUD_VERIFY_DIR/AA-35.cloud.gate"; publish AA-35
 accept AA-35;                                   check "no commits -> accepted" "$?" 0
 setup AA-36; : > "$CLOUD_VERIFY_DIR/AA-36.cloud.gate"; commit src/a.rs "fn fixed() {}" fix; publish AA-36
@@ -830,6 +834,38 @@ accept AA-77;                                   check "edit to a file the split 
 check "  ...for that reason (AA-77)" "$(why AA-77 'outside the task')" 1
 rm -f "$CLOUD_VERIFY_DIR"/AA-7[67].cloud.resolve
 
+# A split into thousands of files: the list outgrows a pipe buffer, and a file near
+# its start has to be found in it all the same.
+setup_resolve AA-74; g checkout -q main; g rm -q src/a.rs
+( cd "$R/src" && seq -f 'part_with_a_rather_long_name_%05g.rs' 1 4000 | while read -r n; do echo "// $n" > "$n"; done )
+g add src; g commit -q -m "split wide"; g push -q origin main; ONTO="$(g rev-parse HEAD)"; g fetch -q origin
+sed -i "s/^rebased-onto: .*/rebased-onto: $ONTO/" "$CLOUD_VERIFY_DIR/AA-74.cloud.verdict"; g checkout -q --detach "$ONTO"
+commit src/part_with_a_rather_long_name_00001.rs "fn a2() {}" port; publish AA-74
+accept AA-74;                                   check "a port found early in a very long file list -> accepted" "$?" 0
+rm -f "$CLOUD_VERIFY_DIR/AA-74.cloud.resolve"
+
+# Main keeps each data record in its own file, in another pack; the task edited a
+# shared one. Its record is in scope there, a record it never touched is not.
+OLD_DATA=assets/packs/core/data/en/spells/level_05.spells.json NEW_DATA=assets/packs/player/data/en/spells
+setup_data() {  # task: as setup_resolve, with the task changing `mine` and leaving `other`
+  setup_resolve "$1"; local b='{"spells":{"mine":{"r":1},"other":{"r":1}}}' t='{"spells":{"mine":{"r":2},"other":{"r":1}}}'
+  g checkout -q --detach "$BASE_SHA"; commit "$OLD_DATA" "$b" data; BASE_SHA="$(g rev-parse HEAD)"
+  printf '%s\n' "$t" > "$R/$OLD_DATA"; g commit -qam task; LEASE="$(g rev-parse HEAD)"
+  g checkout -q -B "task/$1" "$LEASE"; g push -qf origin "task/$1"
+  g checkout -q -B main "$BASE_SHA"; g rm -q "$OLD_DATA"
+  commit "$NEW_DATA/mine.spells.json" '{"spells":{"mine":{"r":1}}}' split; commit "$NEW_DATA/other.spells.json" '{"spells":{"other":{"r":1}}}' split2
+  g push -qf origin main; g fetch -q origin; ONTO="$(g rev-parse HEAD)"; g checkout -q --detach "$ONTO"
+  echo "$BASE_SHA" > "$CLOUD_VERIFY_DIR/$1.base"; echo "$LEASE" > "$CLOUD_VERIFY_DIR/$1.cloud.launched-head"
+  echo "refs/heads/cloud-verify/$1/$LEASE" > "$CLOUD_VERIFY_DIR/$1.cloud.ref"
+  sed -i "s/^rebased-onto: .*/rebased-onto: $ONTO/" "$CLOUD_VERIFY_DIR/$1.cloud.verdict"
+}
+setup_data AA-72; commit "$NEW_DATA/mine.spells.json" ' ' port; publish AA-72
+accept AA-72;                                   check "the task's record in the file main gave it -> accepted" "$?" 0
+setup_data AA-73; commit "$NEW_DATA/other.spells.json" ' ' widen; publish AA-73
+accept AA-73;                                   check "a record the task never changed -> rejected" "$?" 1
+check "  ...for that reason (AA-73)" "$(why AA-73 'outside the task')" 1
+rm -f "$CLOUD_VERIFY_DIR"/AA-7[23].cloud.resolve
+
 setup_resolve AA-84 "#[allow(dead_code)] fn a2() {}"; resolved "#[allow(dead_code)] fn a2() {}"; publish AA-84
 accept AA-84;                                   check "the task's own suppression is not charged to the VM -> accepted" "$?" 0
 
@@ -957,10 +993,10 @@ check "refusals do not use up the retries" "$(wc -l < "$DIR/launches" | tr -d ' 
 check "  ...and the session that came up is watched" "$([ -f "$CLOUD_VERIFY_DIR/AA-44.cloud.started" ] && echo yes || echo no)" yes
 check "  ...each refused session deleted" "$(grep -c '^DELETE session_01ABCDEFGH$' "$DIR/session.calls")" 5
 live() { printf '#!/usr/bin/env bash\n[ "$1" = LIVE ] && cat %s\nexit 0\n' "$DIR/live" > "$BIN/session"; chmod +x "$BIN/session"; echo "$1" > "$DIR/live"; }
-live 32; rm -f "$DIR/launches"
+live 28; rm -f "$DIR/launches"
 "$CV" launch AA-45 task/AA-45 >/dev/null 2>&1 & waiter=$!
-sleep 1; check "32 connected -> the launch waits" "$([ -f "$DIR/launches" ] && echo launched || echo waiting)" waiting
-echo 31 > "$DIR/live"; wait "$waiter"
+sleep 1; check "28 connected -> the launch waits" "$([ -f "$DIR/launches" ] && echo launched || echo waiting)" waiting
+echo 27 > "$DIR/live"; wait "$waiter"
 check "  ...and goes when one ends" "$(wc -l < "$DIR/launches" 2>/dev/null | tr -d ' ')" 1
 live "{}"; rm -f "$DIR/launches"
 timeout 10 "$CV" launch AA-45 task/AA-45 >/dev/null 2>&1
@@ -1070,13 +1106,13 @@ check "re-checks and main-repairs go before first builds, oldest first" "$(tr '\
 check "no ticket is left behind, a dead watcher's included" "$(ls -A "$Q" | wc -l | tr -d ' ')" 0
 rm -f "$CLOUD_VERIFY_DIR"/AA-5[0-9].*
 # A re-check that arrives while the account is full passes the first build waiting there.
-live 32; export CLOUD_SESSION="$BIN/session"; rm -f "$DIR/order"
+live 28; export CLOUD_SESSION="$BIN/session"; rm -f "$DIR/order"
 echo 1 > "$CLOUD_VERIFY_DIR/AA-57.freshness"
 for t in 56 57; do
   CLOUD_VERIFY_LAUNCH_SPACING=3 CLOUD_VERIFY_QUEUE_POLL=0.1 "$CV" launch AA-$t task/AA-$t >/dev/null 2>&1 &
   queued $((t - 55)); sleep 0.3
 done
-echo 31 > "$DIR/live"; wait
+echo 27 > "$DIR/live"; wait
 check "a re-check goes ahead of a first build waiting for a container" "$(tr '\n' ' ' < "$DIR/order")" "AA-57 AA-56 "
 export CLOUD_SESSION="$BIN/session-default"; rm -f "$BIN/session" "$CLOUD_VERIFY_DIR"/AA-5[0-9].*
 
