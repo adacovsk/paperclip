@@ -1132,7 +1132,7 @@ check "prompt reads a signal 9 kill as not judged" "$(grep -c 'killed by signal 
 # A resolve verify starts on a branch that predates main, setup hook included, so
 # only a re-run after the rebase puts Python at the pins the guards need.
 check "prompt re-runs the setup hook before the guards" \
-  "$(grep -c 'session-start\.sh.*Then:.*bash scripts/verify\.sh' "$DIR/launch.cmd")" 1
+  "$(grep -c 'GUARDS FIRST.*session-start\.sh.*bash scripts/verify\.sh.*Gate commands' "$DIR/launch.cmd")" 1
 rm -f "$CLOUD_VERIFY_DIR"/AA-43.*
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

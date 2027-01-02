@@ -169,6 +169,41 @@ model_for() { if [ -f "$STATE_DIR/$1.cloud.resolve" ]; then echo "$RESOLVE_MODEL
 # of their own beside the shared one (cloud-pace.py).
 gate_check() { CLOUD_PACE_MODEL="$(model_for "$1")" "$GATE" check "$1" 2>/dev/null; }
 
+# THE PROMPTS. Each holds only what the session must do: the commands, the limits
+# acceptance enforces and the verdict format. The reasons stay out here, because every
+# turn of every session pays for the text again:
+#   - Guards come before cargo because they take minutes and the compile most of an
+#     hour. The setup hook is re-run because the one at startup came from the branch as
+#     launched, and an old one leaves Python packages newer than the pins, so the asset
+#     build redraws files nobody touched and the guards fail for nothing.
+#   - Schemas are regenerated before the tests because lib tests read the committed
+#     schema files: tests run first judge schemas that will not land.
+#   - Swap, because the rustc of the lib test target outgrows the VM's memory and the
+#     kernel kills it with no compiler error.
+#   - The explicit timeout, because a background command is killed at its own timeout and
+#     the default one ends a cold clippy mid-compile. Waiting on the notification, because
+#     every polling turn costs a full context read.
+#   - INCONCLUSIVE for a gate that never finished, because it judged nothing and is
+#     relaunched rather than read as red.
+prompt_limits() {
+  cat <<PROMPT
+HARD LIMITS. The only ref you may push is ${1}.
+Never open, comment on or merge a pull request, or change repository settings.
+Work that breaks these rules is discarded.
+PROMPT
+}
+
+prompt_publish() {
+  cat <<PROMPT
+     git commit --allow-empty -F <file>
+     git push origin HEAD:${1}
+   If the push fails, print the error. Then stop.
+PROMPT
+}
+
+PROMPT_WAIT="with run_in_background: true and timeout: 7200000, then
+   wait for its completion notification: no polling its log, no sleep loops."
+
 verify_prompt() {
   local task="$1" head="$2" ref="$3" cap="$4" repair="${5:-0}" resolve="${6:-0}" wide="${7:-0}" prior="${8:-}"
   local repair_text="" sync_text rebased_line="" prior_text=""
@@ -176,67 +211,52 @@ verify_prompt() {
   if [ -f "$STATE_DIR/$task.cloud.gate" ]; then gate_prompt "$task" "$head" "$ref"; return; fi
   if [ "$wide" = "1" ]; then
     repair_text="
-   WIDE SCOPE. A previous verify of this task finished red on errors outside
-   its files that the identifier rules above could not admit — typically a
-   test or lint elsewhere that the task's behaviour change broke. Any error
-   that remains is in scope, wherever it is: fix it in the existing .rs file
-   it is in and declare that file with an out-of-scope line (code = the error
-   code, lint name or failing test path, identifier = the item you changed).
-   An error ALSO present at \$BASE is not this task's — leave it and say so;
-   restoring main belongs to a main-repair task. The suppression and deletion
-   bans below still apply."
+   WIDE SCOPE. An earlier verify stayed red on errors the rules above do not admit,
+   typically a test or lint the task's behaviour change broke. So any remaining
+   error is in scope, in whatever existing .rs file it is; declare that file with
+   code = the error code, lint name or failing test path, identifier = the item you
+   changed. Leave an error that is also present at \$BASE, and say so."
   fi
   if [ "$repair" = "1" ]; then
     repair_text="
-   THIS TASK RESTORES A RED main. An error that is also present at \$BASE is
-   in scope too, wherever it is: that breakage is exactly what this task exists
-   to remove, and a second break on main is no less its job than the first. Fix
-   it in the existing .rs file it is in and declare that file with an
-   out-of-scope line (code = the error code or lint name, identifier = the item
-   you changed). The suppression and deletion bans below still apply."
+   THIS TASK RESTORES A RED main. Errors also present at \$BASE are in scope too, in
+   whatever existing .rs file they are; declare that file with code = the error code
+   or lint name, identifier = the item you changed."
   fi
   if [ "$resolve" = "1" ]; then
     sync_text="1. git fetch origin ${head} main && git checkout --detach ${head}
-   THIS BRANCH CONFLICTS WITH CURRENT main, and resolving that is your first
-   job. BASE=\$(git rev-parse origin/main), then put the task's own commits on
-   it: git rebase \$BASE (if replaying commit by commit keeps conflicting on
-   intermediate states, git reset --soft to the merge-base, commit once, and
-   rebase that single commit instead). Resolve every conflict by keeping BOTH
-   intents — main's current code plus what the task set out to do. When main has
-   restructured the code (split a file, renamed a type, moved a table), port the
-   task's change onto the new structure rather than restoring the old one. If
-   main already does everything the task did, stop without committing
-   anything: result SUPERSEDED, a 'superseded-by: <sha>' line naming the main
-   commit that implements it (the PR's merge commit when it came in by PR),
-   and under '--- errors ---' the path:line on main that does the task's work.
-   This box closes the task on that verdict, so name the commit only when its
-   change covers the task's — a commit that merely touches the same file is a
-   conflict to resolve, not a supersession.
-   Edit only files the task's own diff touched, or the files main moved one of
-   them to: its new path after a rename, or, when a main commit deleted it and
-   added files beside it in the same directory (one file split into several),
-   those added files. Porting the task's edit into the successor that now holds
-   it is in scope. Anything else follows the out-of-scope rules in step 3; a
-   resolution that needs any other file is a FAIL, not a widening.
-   TASKHEAD=\$(git rev-parse HEAD)    (the resolved task commits on \$BASE)
+   THIS BRANCH CONFLICTS WITH CURRENT main; resolve that first.
+   BASE=\$(git rev-parse origin/main), then git rebase \$BASE. If intermediate
+   commits keep conflicting, git reset --soft to the merge-base, commit once and
+   rebase that one commit.
+   Keep BOTH intents: main's current code plus what the task set out to do. Where
+   main restructured the code (split a file, renamed a type, moved a table), port
+   the task's change onto the new structure; never restore the old one.
+   Edit only the task's own files, or the files main moved one to: its new path
+   after a rename, or the files a main commit added in the same directory when it
+   deleted it (a split). Any other file follows the out-of-scope rules in step 3;
+   if the resolution itself needs one, the result is FAIL.
+   If main already does everything the task did, commit nothing and report result:
+   SUPERSEDED, with superseded-by naming the main commit that does it (the merge
+   commit, for a PR) and the path:line on main under '--- errors ---'. That closes
+   the task, so the commit's change must cover the task's; one that only touches
+   the same file is a conflict to resolve.
+   TASKHEAD=\$(git rev-parse HEAD)    (after the rebase)
    The task's files are: git diff --name-only \$BASE \$TASKHEAD"
     rebased_line="
 rebased-onto: <\$BASE>"
   else
-    sync_text="1. git fetch origin ${head} && git checkout --detach ${head}
-   Do NOT rebase or merge — the other side already put this commit on main and
-   will check that your commits descend from it.
-   git fetch origin main
+    sync_text="1. git fetch origin ${head} main && git checkout --detach ${head}
+   Do NOT rebase or merge: your commits must descend from this one.
    BASE=\$(git merge-base HEAD origin/main)
    TASKHEAD=${head}
-   The task's files are: git diff --name-only \$BASE HEAD"
+   The task's files are: git diff --name-only \$BASE \$TASKHEAD"
   fi
   if [ -n "$prior" ]; then
     prior_text="
-A PREVIOUS ATTEMPT AT THIS EXACT COMMIT WAS DISCARDED by the acceptance check
-on the other side, for this reason: ${prior}
-Produce work that does not trip it again. If the reason is the guard suite,
-run steps 1b and 4 exactly as written and treat any non-zero exit as unfinished.
+A PREVIOUS ATTEMPT AT THIS COMMIT WAS DISCARDED for this reason: ${prior}
+Do not trip it again. If it was the guard suite, run every verify.sh step exactly
+as written and treat a non-zero exit as unfinished.
 "
   fi
   if [ -f "$STATE_DIR/$task.cloud.nocargo" ]; then
@@ -244,32 +264,25 @@ run steps 1b and 4 exactly as written and treat any non-zero exit as unfinished.
   fi
   cat <<PROMPT
 Verify commit ${head} of task ${task}, fixing what you can within the task's scope.
+Whatever happens, even if you stop early, END with step 7: a result left in your
+transcript is never delivered.
 ${prior_text}
-
-WHATEVER HAPPENS BELOW — stopping early, running out of context, hitting a wall
-— END with step 7. A result that exists only in your transcript was never
-delivered: the machine waiting on you cannot tell it from a crashed session.
-
-HARD LIMITS. The only ref you may push is ${ref}. Never push any other branch,
-never open, comment on or merge a pull request, never change repository
-settings. Your commits are inspected before anything uses them, and work that
-breaks these rules is discarded.
+$(prompt_limits "$ref")
 
 ${sync_text}
 
-1b. GUARDS FIRST. They take minutes and the compile takes most of an hour, so run
-   them before any cargo command, on the tree step 1 left. First the setup hook:
+1b. GUARDS FIRST, before any cargo command. Run the setup hook again, then the guards:
      bash .claude/hooks/session-start.sh
-   The one that ran at startup came from the branch as launched, and an old one
-   keeps a Pillow and numpy newer than the pins, so the asset build redraws files
-   nobody touched and the guards fail for nothing. Then:
      PYTHONPATH=scripts bash scripts/verify.sh
-   Fix what it flags in the task's files, commit, re-run; this uses no fix round
-   of step 3. Leave a schema_regen failure for step 2, which regenerates the
-   schemas. If it is red for anything else you may not fix, skip every cargo
-   command: go to step 6 with result: FAIL.
+   Fix what it flags in the task's files, commit, re-run; this uses no fix round.
+   Leave a schema_regen failure for step 2. If it is red for anything else you may
+   not fix, skip all cargo commands and go to step 6 with result: FAIL.
 
-2. Gate commands, in this order. Record each exit status.
+2. Gate commands. Before the first one, once only, add swap, as root or through sudo, and
+   check it with free -m:
+     fallocate -l 16G /swapfile-verify && chmod 600 /swapfile-verify && mkswap /swapfile-verify && swapon /swapfile-verify
+   Record it as a cmd: line, with the error text if it fails, and carry on either way.
+   Then, in this order, recording each exit status:
      cargo clippy --all-targets -- -D warnings -A dead-code
      schemas (below)
      cargo test --lib
@@ -279,73 +292,45 @@ ${sync_text}
    Exit 0 -> schemas: not-relevant. Otherwise run as ONE chained command:
      cargo run --bin generate_schemas && git diff --exit-code assets/schemas/
    Non-empty diff -> commit only assets/schemas/ ('chore: regenerate schemas')
-   -> schemas: regenerated. Empty -> schemas: proved-empty. The generator
-   failing is a red gate. It runs BEFORE the tests because lib tests read the
-   committed assets/schemas/ files: tests run first check schemas that will not
-   land, and a regeneration after them lands schemas no test has read.
+   -> schemas: regenerated. Empty -> schemas: proved-empty. The generator failing
+   is a red gate.
+   Every time, here and in later steps, run each gate as its own Bash call
+   ${PROMPT_WAIT}
+   End each call by appending '<gate>=<exit status>' to a status file.
    No semaphore, no CARGO_INCREMENTAL, no job or codegen-unit limits.
    On 'No space left on device': cargo clean -p rust-bevy-rpg, then re-run.
-
-   MEMORY: ADD SWAP BEFORE THE FIRST cargo COMMAND. The rustc that compiles the
-   lib test target needs more memory than this VM has, and without swap the
-   kernel kills it (signal 9, no compiler error) before any test runs. Run
-   once, as root or through sudo, and record it as a cmd: line:
-     fallocate -l 16G /swapfile-verify && chmod 600 /swapfile-verify && mkswap /swapfile-verify && swapon /swapfile-verify
-   Then confirm with: free -m. If it fails, record the error text in the cmd:
-   line and carry on without it. Swap changes nothing that is built or tested.
-   A gate whose rustc is killed by signal 9 with no compiler error judged
-   nothing: do not count it as a fix round, re-run it at most once, and if it
-   is killed again go to step 6 with result: INCONCLUSIVE, naming the gate and
-   quoting the kill line under '--- errors ---'.
-
-   HOW TO RUN AND WAIT. A background command is KILLED when it reaches its own
-   timeout, and the default timeout (10 minutes) kills a cold clippy mid-compile.
-   Run each gate as its own Bash call with run_in_background: true and
-   timeout: 7200000 (the maximum), ending with an append of '<gate>=<exit status>'
-   to a status file. Then stop and wait for that call's completion notification:
-   do not read its log on a timer and do not start a sleep or until loop as a
-   waiter. The notification is the wait, and every extra turn costs a full
-   context read. This applies to every re-run in step 3 as well.
-   If a gate is stopped by the time limit, do not restart it. Go to step 6 with
-   result: INCONCLUSIVE and name the gate under '--- errors ---'. A gate that
-   never finished judged nothing, so the other side relaunches rather than
-   treating it as red.
+   A gate killed by signal 9 with no compiler error judged nothing: re-run it once,
+   using no fix round. If it is killed again, or the time limit stops a gate (do not
+   re-run that one), go to step 6 with result: INCONCLUSIVE and name the gate, with
+   any kill line, under '--- errors ---'.
 
 3. Fix failures, at most ${cap} rounds of fix -> commit -> re-run step 2.
-   In the task's files, fix anything. In ANY OTHER file, fix an error only when
-   the task's own diff caused it, which here means all of:
+   In the task's files, fix anything. In ANY OTHER file, fix an error only if the
+   task's own diff caused it, meaning all of:
      - its code is one of:${OOS_CODES% }
      - it names an identifier (enum or variant, type, function, method, field,
-       trait item) that appears on a + or - line of
-       git diff \$BASE \$TASKHEAD -- '*.rs'
+       trait item) on a + or - line of git diff \$BASE \$TASKHEAD -- '*.rs'
      - the file is an existing .rs file
-   Typical: match arms for variants the task added (E0004); a call site updated
-   to a signature the task changed (E0061/E0308); a field the task added,
-   supplied in a struct literal (E0063). Edit only at uses of that identifier:
-   every hunk (3 lines of context) must mention it and may remove at most
-   ${OOS_MAX_REMOVED_PER_HUNK} lines. If unsure whether the error also exists at \$BASE, check out
-   \$BASE in a separate worktree and run the clippy gate there; failing there too
-   means it is not this task's. Anything else outside the task's files is not
-   yours: do not edit it; finish with result: FAIL and name it.${repair_text}
-   Declare every out-of-scope file you edit in the verdict (step 6) — an
-   undeclared one gets all of your work rejected. Fix causes, not symptoms: adding
-   #[allow(...)], #[expect(...)] or #[ignore], deleting a test, or weakening an
-   assertion gets all of your work rejected. Commit each round as
-   'fix: <what>' with a 'Stage: architect' line. Still red after ${cap} rounds
-   -> result: FAIL.
+   There, edit only at uses of that identifier: every hunk (3 lines of context) must
+   mention it and may remove at most ${OOS_MAX_REMOVED_PER_HUNK} lines. If unsure whether \$BASE has the
+   error too, run the clippy gate on \$BASE in a separate worktree; if it does, it is
+   not this task's. Leave any other error outside the task's files: result: FAIL,
+   and name it.${repair_text}
+   Fix causes, not symptoms. ALL your work is rejected if you leave an out-of-scope
+   file undeclared in step 6, add #[allow(...)], #[expect(...)] or #[ignore], delete
+   a file or a test the task did not itself delete, or weaken an assertion.
+   Commit each round as 'fix: <what>' with a 'Stage: architect' line. Still red
+   after ${cap} rounds -> result: FAIL.
 
-4. If any commit was made since verify.sh last exited 0, or it has not yet, run it
-   again:
+4. Unless verify.sh has exited 0 since your last commit, run it again, fixing what it
+   flags in the task's files under the limits of step 3:
      PYTHONPATH=scripts bash scripts/verify.sh
-   Fix what it flags in the task's files, commit, re-run. Same limits as step 3.
 
-5. LAST: if any commit since your last step-2 run touched a .rs file (a step-4
-   fix), run step 2 again, so the schemas and the tests you report are the
-   tree you publish. Report schemas: from the last step-2 run. A schemas
-   result of regenerated on any run stays regenerated. No commit may follow
-   this step.
+5. LAST: if a commit since your last step-2 run touched a .rs file, run step 2 again.
+   Report schemas: from the last run, but regenerated on any run stays regenerated.
+   No commit may follow this step.
 
-6. Write the verdict text to a file:
+6. Write the verdict text to a file outside the repository:
 
 CLOUD-VERIFY-V2
 task: ${task}
@@ -363,13 +348,10 @@ cmd: <command> = <exit status>        (one line per command you ran, in order)
 --- errors ---
 <empty on PASS; otherwise the full compiler/guard output with file:line>
 
-   result is PASS only if every step-2 gate and the last verify.sh run exited 0
-   and step 5 did not fail.
+   PASS only if the last run of every step-2 gate and of verify.sh exited 0.
 
-7. Publish — your commits plus the verdict, to ${ref} and nowhere else:
-     git commit --allow-empty -F <file>
-     git push origin HEAD:${ref}
-   If the push fails, print the error. Then stop.
+7. Publish your commits plus the verdict:
+$(prompt_publish "$ref")
 PROMPT
 }
 
@@ -380,19 +362,17 @@ PROMPT
 gate_prompt() {
   local task="$1" head="$2" ref="$3"
   cat <<PROMPT
-Run the landing gate on commit ${head} of task ${task}. Do not run cargo, do not
-edit any file, do not fix anything, and make no commit but the empty one in step 4.
+Run the landing gate on commit ${head} of task ${task}. Do not run cargo, edit any
+file or fix anything, and make no commit but the empty one in step 4.
 
-HARD LIMITS. The only ref you may push is ${ref}. Never push any other branch,
-never open, comment on or merge a pull request, never change repository settings.
+$(prompt_limits "$ref")
 
 1. git fetch origin ${head} main && git checkout --detach ${head}
    Do NOT rebase or merge. BASE=\$(git merge-base HEAD origin/main)
 2. bash .claude/hooks/session-start.sh
    PYTHONPATH=scripts bash scripts/verify.sh
-   Run the second in the background with timeout: 7200000 and wait for its completion
-   notification; do not poll its log. Record both exit statuses.
-   If the gate changed tracked files, leave them uncommitted.
+   Run the second ${PROMPT_WAIT}
+   Record both exit statuses. Leave tracked files the gate changed uncommitted.
 3. Write the verdict text to a file outside the repository:
 
 CLOUD-VERIFY-V2
@@ -406,12 +386,10 @@ cmd: PYTHONPATH=scripts bash scripts/verify.sh = <exit status>
 --- errors ---
 <empty on PASS; otherwise the full output of each failed stage>
 
-   result is PASS only if verify.sh exited 0, FAIL if it reported a failure, and
-   INCONCLUSIVE if it was stopped before it finished.
+   PASS only if verify.sh exited 0, FAIL if it reported a failure, INCONCLUSIVE if it
+   was stopped before it finished.
 4. Publish, whatever the result:
-     git commit --allow-empty -F <file>
-     git push origin HEAD:${ref}
-   If the push fails, print the error. Then stop.
+$(prompt_publish "$ref")
 PROMPT
 }
 
@@ -422,25 +400,21 @@ no_cargo_prompt() {
   local task="$1" head="$2" ref="$3" cap="$4" sync_text="$5" rebased_line="$6" prior_text="$7"
   cat <<PROMPT
 Check commit ${head} of task ${task}, fixing what you can within the task's scope.
-This change holds nothing cargo compiles or its tests read, so DO NOT RUN cargo AT ALL,
-and change no .rs file, Cargo manifest, schema or game data file.
+Nothing in this change is read by cargo, so DO NOT RUN cargo AT ALL, and change no
+.rs file, Cargo manifest, schema or game data file.
+Whatever happens, even if you stop early, END with step 5: a result left in your
+transcript is never delivered.
 ${prior_text}
-WHATEVER HAPPENS BELOW, END with step 5. A result that exists only in your transcript
-was never delivered.
-
-HARD LIMITS. The only ref you may push is ${ref}. Never push any other branch,
-never open, comment on or merge a pull request, never change repository
-settings. Your commits are inspected before anything uses them, and work that
-breaks these rules is discarded.
+$(prompt_limits "$ref")
 
 ${sync_text}
 
-2. Run the project's checks. First the setup hook, then the checks:
+2. Run the setup hook, then the project's checks:
      bash .claude/hooks/session-start.sh
      PYTHONPATH=scripts bash scripts/verify.sh
-   Run the second in the background with timeout: 7200000 and wait for its completion
-   notification; do not poll its log. Record both exit statuses. If it is stopped before
-   it finishes, go to step 4 with result: INCONCLUSIVE.
+   Run the second ${PROMPT_WAIT}
+   Record both exit statuses. If it is stopped before it finishes, go to step 4 with
+   result: INCONCLUSIVE.
 
 3. Fix what it flags, in the task's files only, at most ${cap} rounds of fix -> commit ->
    run verify.sh again. Fix causes, not symptoms: deleting a test or a file, or weakening
@@ -463,12 +437,10 @@ cmd: <command> = <exit status>        (one line per command you ran, in order)
 --- errors ---
 <empty on PASS; otherwise the full output of each failed stage>
 
-   result is PASS only if the last verify.sh run exited 0.
+   PASS only if the last verify.sh run exited 0.
 
-5. Publish your commits plus the verdict, to ${ref} and nowhere else:
-     git commit --allow-empty -F <file>
-     git push origin HEAD:${ref}
-   If the push fails, print the error. Then stop.
+5. Publish your commits plus the verdict:
+$(prompt_publish "$ref")
 PROMPT
 }
 
@@ -477,18 +449,17 @@ PROMPT
 # and runs them on the base too when one fails: the caller is stopped only by a failure
 # the base does not have.
 commit_gate_prompt() {
-  local task="$1" head="$2" ref="$3" kind keep base keep_text="If the guards changed tracked files, leave them uncommitted."
+  local task="$1" head="$2" ref="$3" kind keep base keep_text="Leave tracked files the guards changed uncommitted."
   { read -r _; read -r kind; read -r base; read -r keep; } < "$STATE_DIR/$task.gate-commit"
   [ "$kind" = guards ] || { gate_prompt "$task" "$head" "$ref"; return; }
-  [ -z "$keep" ] || keep_text="If the guards on ${head} changed the tracked file ${keep} and no other,
-   commit that one file alone: git commit -m 'chore: lower the baseline' -- ${keep}
+  [ -z "$keep" ] || keep_text="If the guards changed the tracked file ${keep} and no other, commit it
+   alone: git commit -m 'chore: lower the baseline' -- ${keep}
    Leave any other change uncommitted."
   cat <<PROMPT
-Run the project's guards on commit ${head}. Do not run cargo, do not edit any file, do not
-fix anything, and make no commit but those steps 2 and 4 name.
+Run the project's guards on commit ${head}. Do not run cargo, edit any file or fix
+anything, and make no commit but those steps 2 and 4 name.
 
-HARD LIMITS. The only ref you may push is ${ref}. Never push any other branch,
-never open, comment on or merge a pull request, never change repository settings.
+$(prompt_limits "$ref")
 
 1. git fetch origin ${head} main && git checkout --detach ${head}
    Do NOT rebase or merge. BASE=${base}
@@ -498,11 +469,11 @@ never open, comment on or merge a pull request, never change repository settings
    Record its exit status, then list what failed:
      sed -n 's/^::error::\(.*\) failed (exit .*/\1/p' /tmp/gate-head.log | sort -u
    ${keep_text}
-   Only if that list is not empty, run the same guards on the base, from a second worktree:
+   Only if that list is not empty, run the same guards on the base:
      git worktree add --detach /tmp/gate-base \$BASE && cd /tmp/gate-base
      PYTHONPATH=/tmp/gate-base/scripts python3 scripts/run_guards.py --base-sha \$BASE --changed-files /tmp/gate-changed > /tmp/gate-base.log 2>&1
-   and list what failed there with the same sed on /tmp/gate-base.log. Go back to the
-   first checkout afterwards.
+   list what failed there with the same sed on /tmp/gate-base.log, and go back to the
+   first checkout.
 3. Write the verdict text to a file outside the repository:
 
 CLOUD-VERIFY-V2
@@ -516,12 +487,10 @@ failed-on-base: <guard>               (one line per guard the second list names)
 --- errors ---
 <the output of each guard that failed on ${head}; empty when none did>
 
-   result is PASS if run_guards.py exited 0 on ${head}, FAIL if it named a failed guard,
-   and INCONCLUSIVE if it did not run to its end.
+   PASS if run_guards.py exited 0 on ${head}, FAIL if it named a failed guard,
+   INCONCLUSIVE if it did not run to its end.
 4. Publish, whatever the result:
-     git commit --allow-empty -F <file>
-     git push origin HEAD:${ref}
-   If the push fails, print the error. Then stop.
+$(prompt_publish "$ref")
 PROMPT
 }
 
