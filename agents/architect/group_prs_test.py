@@ -33,9 +33,9 @@ elif a[1] == "view": print(json.dumps(row(a[2])))
 elif a[1] == "create":
     if os.path.exists(stub + "/no-create"): sys.exit(1)
     n = str(max(map(int, prs)) + 1)
-    prs[n] = {"state": "OPEN", "head": a[a.index("--head") + 1], "body": a[a.index("--body") + 1]}
+    prs[n] = {"state": "OPEN", "draft": "--draft" in a, **{k: a[a.index("--" + k) + 1] for k in ("head", "title", "body")}}
     print("https://x/pull/" + n)
-elif a[1] == "edit": prs[a[2]].update(title=a[a.index("--title") + 1], body=a[a.index("--body") + 1])
+elif a[1] == "edit": prs[a[2]].update({k: a[a.index("--" + k) + 1] for k in ("title", "body") if "--" + k in a})
 elif a[1] == "ready": prs[a[2]]["draft"] = "--undo" in a
 elif a[1] == "comment": prs[a[2]].setdefault("comments", []).append(a[a.index("--body") + 1])
 elif a[1] == "close": prs[a[2]].update(state="CLOSED", sha=sha(prs[a[2]]["head"]), said=a[a.index("--comment") + 1])
@@ -56,7 +56,8 @@ class Group(unittest.TestCase):
         self.stub("relaunch", 'echo "relaunch $*${CLOUD_VERIFY_WIDE:+ wide}" >> $STUB/calls; S=$STUB/cache/paperclip-verify; '
                               'rm -f $S/$1.exit; [ ! -e $STUB/relaunch.rc ] || exit 1; rm -f $S/$1.base-red; '
                               'git -C $PAPERCLIP_PROJECT merge-base origin/main $(git -C $STUB/wt/$1 rev-parse HEAD) > $S/$1.base')
-        self.stub("land", 'echo "land $*" >> $STUB/calls; cat $STUB/land.says 2>/dev/null; exit $(cat $STUB/land.rc 2>/dev/null || echo 0)')
+        self.stub("land", 'echo "land $*" >> $STUB/calls; cat $STUB/land.says 2>/dev/null; rc=$(cat $STUB/land.rc 2>/dev/null || echo 0); '
+                          '[ $rc != 0 ] || $GROUP_GH pr ready $((${1#op-group-} + 4)); exit $rc')
         self.stub("merge", 'echo "merge $*" >> $STUB/calls; rc=$(head -1 $STUB/merge.rc 2>/dev/null || echo 0); '
                            'sed -i 1d $STUB/merge.rc 2>/dev/null; [ "$rc" = 0 ] || { echo "op-merge #$1: not yet"; exit $rc; }; '
                            'cd $PAPERCLIP_PROJECT; git fetch -q origin; git checkout -q --detach origin/main; '
@@ -547,7 +548,7 @@ class Tending(Group):
         self.assertEqual(groups.check("op-group-9"), 1)
 
 
-class Merging(Group):
+class Passed(Group):
     """Two groups, #5 (T-1, T-2) and #6 (T-3, T-4). The stub says `main`'s advance reaches neither."""
 
     def setUp(self):
@@ -572,6 +573,117 @@ class Merging(Group):
         self.sh("git", "fetch", "-q", "origin")
         return [groups.contains(f"refs/heads/task/T-{n}", "origin/main") for n in tasks]
 
+    def is_open(self, pr):
+        return not self.prs()[str(pr)]["draft"]
+
+
+class Waiting(Passed):
+    """A passed group is open until a person merges it, and a draft whenever it must be built again."""
+
+    def test_a_group_that_passes_is_opened_and_never_merged(self):
+        self.assertFalse(self.is_open(5))
+        self.passed(1)
+        self.step(1, 2, 3, 4)
+        self.assertTrue(self.is_open(5))
+        self.assertFalse(self.is_open(6))
+        self.assertEqual(self.merges(), [])
+        self.assertIn("waits for you to merge", self.prs()["5"]["body"])
+        self.assertNotIn("merged by itself", self.prs()["5"]["body"])
+
+    def test_a_body_from_before_is_corrected_when_it_passes(self):
+        self.prs({**self.prs(), "5": {**self.prs()["5"], "body": "It is merged by itself once it passes."}})
+        self.passed(1)
+        self.assertNotIn("merged by itself", self.prs()["5"]["body"])
+
+    def test_main_moving_elsewhere_or_a_member_worked_on_leaves_it_open(self):
+        self.passed(1)
+        sent = len(self.calls())
+        self.commit("main", {"elsewhere.rs": "x\n"})
+        self.step(3, 4)
+        self.assertEqual(self.calls()[sent:], [])
+        self.assertTrue(self.is_open(5))
+        self.assertEqual(self.prs()["5"]["title"], "Group 1: 2 PRs, built together")
+
+    def test_main_moving_into_it_makes_it_a_draft_until_it_passes_again(self):
+        self.passed(1)
+        self.stub("fresh", "exit 0")
+        self.commit("main", {"base.rs": "moved\n"})
+        self.step(1, 2, 3, 4)
+        self.assertFalse(self.is_open(5))
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+        self.assertIn("main", self.holds(1))
+        self.passed(1)
+        self.assertTrue(self.is_open(5))
+
+    def overtaken(self):
+        """`main` moves into #5 once more often than it is built again for."""
+        self.stub("fresh", "exit 0")
+        for n in range(groups.TRIES + 1):
+            self.passed(1)
+            self.commit("main", {"base.rs": f"moved {n}\n"})
+            self.step(1, 2, 3, 4)
+
+    def test_past_the_limit_it_stays_open_and_says_main_has_changed(self):
+        self.overtaken()
+        self.step(1, 2, 3, 4)
+        self.assertTrue(self.is_open(5))
+        self.assertIn("main has changed since", self.prs()["5"]["title"])
+        self.assertEqual(len([c for c in self.prs()["5"]["comments"] if "main" in c]), 1)
+        self.assertEqual(self.merges(), [])
+
+    def test_merging_main_into_its_branch_has_it_built_again(self):
+        self.overtaken()
+        self.sh("git", "fetch", "-q", "origin")
+        self.sh("git", "checkout", "-q", "--detach", "origin/op/group-1")
+        self.sh("git", "merge", "-q", "--no-edit", "origin/main")
+        self.sh("git", "push", "-q", "origin", "HEAD:op/group-1")
+        self.step(1, 2, 3, 4)
+        self.assertFalse(self.is_open(5))
+        self.assertEqual(self.prs()["5"]["title"], "Group 1: 2 PRs, built together")
+        self.assertEqual(groups.load()["groups"][0]["stale"], 0)
+
+    def test_a_red_main_builds_nothing_again(self):
+        self.passed(1)
+        self.stub("fresh", "exit 0")
+        self.commit("main", {"base.rs": "moved\n"})
+        (self.state / ".main-red").write_text("x")
+        self.step(1, 2, 3, 4)
+        self.assertTrue(self.is_open(5))
+        (self.state / ".main-red").unlink()
+        self.step(1, 2, 3, 4)
+        self.assertFalse(self.is_open(5))
+
+    def test_a_step_that_fails_half_way_does_not_leave_a_draft_nothing_builds(self):
+        self.passed(1)
+        self.stub("fresh", "exit 0")
+        self.commit("main", {"base.rs": "moved\n"})
+        hook = self.origin / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.step(1, 2, 3, 4)
+        self.assertIn("left for the next step", self.out)
+        self.assertFalse(self.is_open(5))
+        hook.unlink()
+        self.step(1, 2, 3, 4)
+        self.assertEqual(self.calls()[-1], "relaunch op-group-1 op-group-1 retry")
+
+    def test_status_says_which_can_be_merged(self):
+        self.passed(1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            groups.status()
+        self.assertRegex(out.getvalue(), r"op-group-1  #5  ready to merge .*\n.*op-group-2  #6  building")
+
+
+class Merging(Passed):
+    """GROUP_AUTO_MERGE=1."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(groups, "AUTO_MERGE", True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_a_group_that_passes_is_merged_in_the_same_step(self):
         self.passed(1)
         self.assertEqual(self.merges(), ["merge 5"])
@@ -595,7 +707,7 @@ class Merging(Group):
         self.passed(1)
         self.passed(1)
         self.assertEqual(self.merges(), [])
-        self.assertEqual([c for c in self.prs()["5"]["comments"] if "Not merged by itself" in c],
+        self.assertEqual([c for c in self.prs()["5"]["comments"] if "This passed, but main" in c],
                          self.prs()["5"]["comments"][-1:])
 
     def test_a_landing_that_stopped_checking_main_is_left_to_a_person(self):
@@ -632,13 +744,6 @@ class Merging(Group):
         (self.dir / "merge.rc").write_text("1\n")
         self.passed(2)
         self.assertEqual(self.merges()[3:].count("merge 6"), 1)
-
-    def test_it_can_be_switched_off(self):
-        with mock.patch.object(groups, "AUTO_MERGE", False):
-            self.passed(1)
-            self.step(1, 2, 3, 4)
-        self.assertEqual(self.merges(), [])
-        self.assertEqual(groups.load()["groups"][0]["status"], "ready")
 
 
 if __name__ == "__main__":

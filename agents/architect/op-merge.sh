@@ -30,7 +30,7 @@
 # GROUPS. `op/group-<n>` is a merge of several PRs, built once (group_prs.py), and
 # merging it merges them all. It merges only while each of them is still open at the
 # head that was built. A PR whose build is a group's is merged by merging the group.
-# group_prs.py calls this by itself for a group that passed.
+# The operator runs it for a group that passed; group_prs.py does only with GROUP_AUTO_MERGE=1.
 #
 # MAIN-REPAIRS MERGE BEFORE THEIR VERIFY. A PR whose title is `ci-fix:` or whose
 # body carries a `Main-repair:` line exists to make a red `main` green, and that

@@ -50,7 +50,8 @@ whole instruction set. This script runs those rows directly:
                                              Architect on that Verify once
   Verify dispatched, cloud lane on          -> it waits to be built with others, at most
                                              GROUP_WAIT_S: architect/group_prs.py, detached,
-                                             builds, fixes and merges the groups
+                                             builds and fixes the groups, and
+                                             opens the PR of one that passed
   Verify dispatched, built alone            -> launch it here, in the cloud lane or locally,
                                              the Verify assigned to the Dispatcher until
                                              a model is needed

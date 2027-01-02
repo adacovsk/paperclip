@@ -43,17 +43,21 @@ lays the group anew on `main` and force-pushes it: a revert would leave the memb
 commits in the history, and GitHub would mark its PR merged. A fix pushed to the group's
 branch is kept and built.
 
-WHEN IT PASSES it is merged here, through op-merge.sh, with nobody asked. A passed group
-that waited for a person was overtaken by other merges, and had to be built again. What
-was built is what has to merge, so it does not merge while:
+WHEN IT PASSES its PR goes from draft to open, and a person merges it. Other merges
+overtake a group that waits, so each step checks it again, and open keeps meaning that
+what was built is what merges:
 
-- `main` is red, its PR is a draft again (how a person holds it), or a member has new
-  commits, a hold, or is being worked on
 - `main` has changed since in something that can interact with the group (the freshness
-  check every landing uses). It is then built again with `main` merged in, at most TRIES
-  times; past that, or when land.sh stopped re-checking it, a person merges it
+  check every landing uses), or conflicts with it: its PR is a draft again, and it is
+  built with `main` merged in. Any other change of `main` leaves it open
+- after TRIES of those, or when land.sh stopped re-checking it, it stays open, and its
+  title and a comment say that `main` has changed since. Merging `main` into its branch
+  has it built again
+- while `main` is red nothing is built for this, since the build would fail on that
 
-GROUP_AUTO_MERGE=0 leaves every group to a person.
+A PR that a person made a draft again is left as it is. GROUP_AUTO_MERGE=1 merges a passed
+group here instead, through op-merge.sh, unless `main` is red, `main` has changed as above,
+its PR is a draft, or a member has a hold or is being worked on.
 
 A group's PR is closed only when fewer than two PRs are left in it, or when it could not
 be sent to be built for GIVE_UP_S.
@@ -72,7 +76,7 @@ Files in the verify cache:
 Exit:   0 done, 1 check failed, 2 usage or an unreadable origin.
 Env:    PAPERCLIP_PROJECT (required), XDG_CACHE_HOME, GROUP_SIZE (8), GROUP_MAX_OUT (4),
         GROUP_WAIT_S (2700), GROUP_GENERATED (path prefix, default assets/schemas/),
-        GROUP_AUTO_MERGE (1), GROUP_GH / GROUP_RELAUNCH / GROUP_LAND / GROUP_MERGE /
+        GROUP_AUTO_MERGE (0), GROUP_GH / GROUP_RELAUNCH / GROUP_LAND / GROUP_MERGE /
         GROUP_CV / GROUP_REAP / GROUP_FRESHNESS (test seams).
 """
 
@@ -104,7 +108,7 @@ TRIES = 2
 #: As launch-gate.sh's PROBE_MAX_WAIT: a wrong blame must not hold a group for good.
 MAIN_WAIT_S = 21600
 GIVE_UP_S = 21600
-AUTO_MERGE = os.environ.get("GROUP_AUTO_MERGE", "1") == "1"
+AUTO_MERGE = os.environ.get("GROUP_AUTO_MERGE", "0") == "1"
 #: GitHub works out whether a PR merges only after its last push or edit, in some seconds.
 MERGE_TRIES, MERGE_PAUSE_S = 4, 10
 SRC_LOC = re.compile(r"[\w./-]+\.rs:\d+")
@@ -261,7 +265,8 @@ def branch_of(group: dict) -> str:
 
 
 def title_of(group: dict) -> str:
-    return f"Group {group['n']}: {len(group['members'])} PRs, built together"
+    built = "built together" + (", but main has changed since" if group["by_hand"] else "")
+    return f"Group {group['n']}: {len(group['members'])} PRs, {built}"
 
 
 def body_of(group: dict) -> str:
@@ -270,8 +275,10 @@ def body_of(group: dict) -> str:
         f"Merging this PR merges each of these:\n\n{listed}\n\n"
         "Each was reviewed on its own PR. They share no file except generated ones, and this "
         "branch is their merge onto `main`, built once.\n\n"
-        "To leave one out, close its PR: the rest are built again here.\n"
-        + ("\nIt is merged by itself once it passes. To hold it then, convert it to a draft.\n" if AUTO_MERGE else "")
+        "To leave one out, close its PR: the rest are built again here.\n\n"
+        + ("It is merged by itself once it passes. To hold it then, convert it to a draft.\n" if AUTO_MERGE else
+           "While this is a draft it is still being built. Open means that it passed and waits for you to merge "
+           "it. When `main` changes in a way that can affect it, it is a draft again until it passes again.\n")
     )
 
 
@@ -425,6 +432,8 @@ def send(state: dict, group: dict, main: str, wide: bool = False, tip: str | Non
     if watched(key):
         run(tool("REAP", "reap-verify.sh"), key, "verify-done")
     if group["status"] == "ready":
+        # First: a step that fails below would otherwise leave a draft that nothing builds.
+        group.update(status="unsent", by_hand=False)
         on_pr(group, "ready", "--undo")
         on_pr(group, "edit", "--title", title_of(group), "--body", body_of(group))  # without land.sh's "green"
     if not worktree.is_dir():
@@ -572,14 +581,14 @@ def tend(state: dict, group: dict, main: str, prs: dict[int, dict], finished: di
         return
     if not contains(f"refs/remotes/origin/{branch_of(group)}", f"refs/heads/{branch_of(group)}"):
         say(f"{key}: built again with what was pushed to its branch")
-        send(state, group, main, errors=[], fixes=0, waits=0)
+        send(state, group, main, errors=[], fixes=0, waits=0, stale=0)
         return
     if group["status"] == "ready":
         if own.get("mergeable") == "CONFLICTING":
             say(f"{key}: conflicts with main, which is merged in")
             send(state, group, main)
         elif not own.get("isDraft"):
-            merge_group(state, group, finished)
+            keep_ready(state, group, finished)
         return
     code = read(STATE / f"{key}.exit")
     if not code:
@@ -602,6 +611,8 @@ def tend(state: dict, group: dict, main: str, prs: dict[int, dict], finished: di
 
 
 def land(state: dict, group: dict, main: str, finished: dict[int, str]) -> None:
+    # land.sh keeps the body it finds, and this one may have been written by an older version.
+    on_pr(group, "edit", "--title", title_of(group), "--body", body_of(group))
     done = run(tool("LAND", "land.sh"), key_of(group), key_of(group), title_of(group))
     said = (done.stdout.strip().splitlines() or ["land.sh said nothing"])[-1]
     say(f"{key_of(group)}: {said}")
@@ -610,7 +621,7 @@ def land(state: dict, group: dict, main: str, finished: dict[int, str]) -> None:
     if done.returncode == 0:
         group.update(status="ready", land_tries=0)
         save(state)
-        merge_group(state, group, finished)
+        keep_ready(state, group, finished)
     elif done.returncode != 2:
         group["land_tries"] += 1
         if "conflicts with origin/main" in said or group["land_tries"] >= LAND_TRIES:
@@ -621,20 +632,22 @@ def land(state: dict, group: dict, main: str, finished: dict[int, str]) -> None:
 
 
 def by_hand(group: dict, why: str) -> None:
-    """Leave a passed group to a person, and say so where they look."""
-    if AUTO_MERGE and not group["by_hand"]:
+    """Stop building a passed group again for what `main` does, and say so where a person looks."""
+    if not group["by_hand"]:
         group["by_hand"] = True
+        on_pr(group, "edit", "--title", title_of(group))
         on_pr(group, "comment", "--body",
-              f"Not merged by itself: {why}. Merge it with `op-merge.sh {group['pr']}` if that is fine.")
+              f"This passed, but {why}. Merge it with `op-merge.sh {group['pr']}` if that is fine, "
+              f"or merge `main` into `{branch_of(group)}` to have it built again.")
 
 
-def merge_group(state: dict, group: dict, finished: dict[int, str]) -> None:
-    """Merge a group that passed, or build it again when `main` has moved into it since."""
+def keep_ready(state: dict, group: dict, finished: dict[int, str]) -> None:
+    """Build a passed group again when `main` has moved into it since; else it waits to be merged."""
     key = key_of(group)
-    if not AUTO_MERGE or group["by_hand"] or (STATE / ".main-red").exists():
+    if group["by_hand"] or (STATE / ".main-red").exists():
         return
     busy = [m for m in group["members"] if finished.get(m["pr"]) != m["head"]]
-    if busy:
+    if AUTO_MERGE and busy:
         say(f"{key}: passed, not merged while " + ", ".join(f"#{m['pr']}" for m in busy) + " is held or worked on")
         return
     git("fetch", "-q", "origin", "main")  # a group merged earlier in this step moved it
@@ -647,6 +660,8 @@ def merge_group(state: dict, group: dict, finished: dict[int, str]) -> None:
             return
         say(f"{key}: main changed since it passed, built again")
         send(state, group, main, stale=group["stale"] + 1)
+        return
+    if not AUTO_MERGE:
         return
     for left in reversed(range(MERGE_TRIES)):
         done = run(tool("MERGE", "op-merge.sh"), str(group["pr"]))
@@ -767,7 +782,9 @@ def check(key: str) -> int:
 def status() -> int:
     groups = load()["groups"]
     for g in groups:
-        doing = "merge by hand" if g["by_hand"] else g["status"]
+        doing = "ready to merge" if g["status"] == "ready" else g["status"]
+        if g["by_hand"]:
+            doing = "main has moved"
         if mark(key_of(g), "base-red").exists():
             doing = "waits for main"
         print(f"{key_of(g)}  #{g['pr']}  {doing:14}  " + " ".join(f"#{m['pr']}" for m in g["members"]))
