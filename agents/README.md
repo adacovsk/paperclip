@@ -162,8 +162,9 @@ and builds that once:
   every PR in it. The group holds fixes its build made, which no one reviewed
 - open stays true while it waits. When `main` changes in something that can interact with the
   group, or conflicts with it, its PR is a draft again and it is built with `main` merged in.
-  Any other change of `main` leaves it open. After two of those it stays open, and its title
-  and a comment say that `main` has changed since. While `main` is red nothing is built for this
+  Any other change of `main` leaves it open. After its first pass it is built again only once
+  for such a change. Past that it opens, or stays open, and its title and a comment say that
+  `main` has changed since. While `main` is red nothing is built for this
 - `GROUP_AUTO_MERGE=1` in the Dispatcher's environment merges a passed group without the operator
 - to leave a PR out, close it: the rest are built again in the same group PR
 - red because of `main`: the group waits. `main` is to blame when another group or a build
@@ -175,7 +176,8 @@ and builds that once:
   alone, and the rest are built again in the same group PR. When the errors name no one PR,
   half the group moves to a new group
 - a member with new commits has them merged in once they are reviewed. One that closes, or
-  is being worked on again, leaves
+  is being worked on again, leaves. The fixes the group's build made stay, except in files
+  of the PR that left
 - a fix pushed to the group's branch is kept and built
 - a PR in a group is built, landed and judged by nothing else (`{parent}.grouped`)
 

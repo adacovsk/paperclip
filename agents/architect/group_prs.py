@@ -40,8 +40,9 @@ red closed every open group over one break on `main`, with nothing wrong in any 
 A member with new commits has them merged in, once the Dispatcher names that head as
 finished. A member that closes, or is being worked on again, is left out. Leaving one out
 lays the group anew on `main` and force-pushes it: a revert would leave the member's
-commits in the history, and GitHub would mark its PR merged. A fix pushed to the group's
-branch is kept and built.
+commits in the history, and GitHub would mark its PR merged. The fixes that the group's own
+builds made are put on it again, except in files of the PR that left: without them it failed
+once more on what was already fixed. A fix pushed to the group's branch is kept and built.
 
 WHEN IT PASSES its PR goes from draft to open, and a person merges it. Other merges
 overtake a group that waits, so each step checks it again, and open keeps meaning that
@@ -50,9 +51,10 @@ what was built is what merges:
 - `main` has changed since in something that can interact with the group (the freshness
   check every landing uses), or conflicts with it: its PR is a draft again, and it is
   built with `main` merged in. Any other change of `main` leaves it open
-- after TRIES of those, or when land.sh stopped re-checking it, it stays open, and its
-  title and a comment say that `main` has changed since. Merging `main` into its branch
-  has it built again
+- RETESTS bounds those, counted from its first pass and not from its opening. Past it the
+  group opens, or stays open, and its title and a comment say that `main` has changed since.
+  `main` changes faster than a group builds, so more of them only kept passed groups drafts.
+  Merging `main` into its branch has it built again
 - while `main` is red nothing is built for this, since the build would fail on that
 
 A PR that a person made a draft again is left as it is. GROUP_AUTO_MERGE=1 merges a passed
@@ -105,6 +107,8 @@ WATCHER_GRACE_S = 600
 LAND_TRIES = 3
 #: Builds a group gets to fix its own failure, and waits it gets for `main`, before a PR leaves it.
 TRIES = 2
+#: Times a group that passed is built again because `main` changed in something that reaches it.
+RETESTS = 1
 #: As launch-gate.sh's PROBE_MAX_WAIT: a wrong blame must not hold a group for good.
 MAIN_WAIT_S = 21600
 GIVE_UP_S = 21600
@@ -431,18 +435,22 @@ def send(state: dict, group: dict, main: str, wide: bool = False, tip: str | Non
         tip = merged
     if watched(key):
         run(tool("REAP", "reap-verify.sh"), key, "verify-done")
-    if group["status"] == "ready":
+    ready, told = group["status"] == "ready", group["by_hand"]
+    if ready:
         # First: a step that fails below would otherwise leave a draft that nothing builds.
-        group.update(status="unsent", by_hand=False)
+        group["status"] = "unsent"
         on_pr(group, "ready", "--undo")
+    if ready or told:
+        group["by_hand"] = False
         on_pr(group, "edit", "--title", title_of(group), "--body", body_of(group))  # without land.sh's "green"
+    # Force: a group laid anew drops commits. Leased on what this step fetched. Before the local
+    # branch moves, so that a push that fails leaves the two as they were.
+    git("push", "--no-verify", "-q", "--force-with-lease", "origin", f"{tip}:refs/heads/{branch_of(group)}")
     if not worktree.is_dir():
         git("worktree", "prune")
         git("worktree", "add", "-q", str(worktree), branch_of(group))
     if run("git", "reset", "-q", "--hard", tip, cwd=worktree).returncode:
         raise RuntimeError(f"{worktree} could not be put on {tip[:9]}")
-    # Force: a group laid anew drops commits. Leased on what this step fetched.
-    git("push", "--no-verify", "-q", "--force-with-lease", "origin", f"{tip}:refs/heads/{branch_of(group)}")
     group.update(change, status="unsent", wide=wide, by_hand=False)
     save(state)  # a step killed from here on sends it at the next one
     start(state, group, "retry")
@@ -470,19 +478,52 @@ def merged_in(group: dict, members: list[dict], main: str, taken: set[str]) -> t
     return tip, files
 
 
+def with_fixes(group: dict, members: list[dict], main: str, tip: str) -> tuple[str, int]:
+    """(`tip`, the merge of `members`, with the fixes made in the group so far on top, how many).
+
+    Not in files of a PR that left, and not where a fix no longer applies: the build fixes those."""
+    try:
+        old = tip_of(group)
+    except RuntimeError:
+        return tip, 0
+    kept = {m["pr"] for m in members}
+    gone = {f for m in group["members"] if m["pr"] not in kept for f in files_of(main, m["head"])}
+    theirs = {f"^{m['head']}" for m in [*group["members"], *members]}
+    count = 0
+    for fix in git("rev-list", "--reverse", "--topo-order", "--no-merges", old, f"^{main}", *theirs).splitlines():
+        paths = [f for f in git("diff", "--name-only", "--no-renames", f"{fix}^", fix).splitlines()
+                 if f not in gone and not generated(f)]
+        tree = keep_ours(f"{fix}^", fix, paths) if paths else None
+        if tree is None:
+            continue
+        # As a cherry-pick does: both sides on the fix's own parent, so that only the fix is merged.
+        ours, mine = (git("commit-tree", t, "-p", f"{fix}^", "-m", "probe") for t in (f"{tip}^{{tree}}", tree))
+        merged = merge(ours, mine, "probe")
+        if merged is None or not git("diff", "--name-only", tip, merged):
+            continue
+        name, mail, when, text = git("log", "-1", "--format=%an%n%ae%n%aI%n%B", fix).split("\n", 3)
+        tip = git("commit-tree", f"{merged}^{{tree}}", "-p", tip, "-m", text,
+                  GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=mail, GIT_AUTHOR_DATE=when)
+        count += 1
+    return tip, count
+
+
 def remake(state: dict, group: dict, main: str, members: list[dict], why: str) -> None:
     """Build a group again with `members`, in the same PR. Whoever no longer fits is released."""
     key = key_of(group)
     taken = {f for g in state["groups"] if g is not group for f in g["files"]}
+    carried = 0
     tip, files = merged_in(group, members, main, taken)
     if tip is None:
         members, tip, files = pick(members, main, taken, len(members))
+        tip, carried = with_fixes(group, members, main, tip)
     if len(members) < 2:
         dissolve(state, group, f"{why}, and fewer than two PRs are left in it")
         return
     kept = {m["pr"] for m in members}
     out = [m for m in group["members"] if m["pr"] not in kept]
-    say(f"{key}: built again, {why}" + "".join(f"; #{m['pr']} is left out" for m in out))
+    say(f"{key}: built again, {why}" + "".join(f"; #{m['pr']} is left out" for m in out)
+        + (f"; {carried} fix(es) made in it kept" if carried else ""))
     send(state, group, main, tip=tip, members=members, files=sorted(files), errors=[], fixes=0, waits=0, stale=0,
          land_tries=0)
     release(group, out)
@@ -613,7 +654,14 @@ def tend(state: dict, group: dict, main: str, prs: dict[int, dict], finished: di
 def land(state: dict, group: dict, main: str, finished: dict[int, str]) -> None:
     # land.sh keeps the body it finds, and this one may have been written by an older version.
     on_pr(group, "edit", "--title", title_of(group), "--body", body_of(group))
-    done = run(tool("LAND", "land.sh"), key_of(group), key_of(group), title_of(group))
+    # relaunch-verify.sh counts the builds for `main` before a landing, and forgets them once it
+    # landed. `stale` holds those and the ones after it, so the cap passed on is what is left.
+    counted = mark(key_of(group), "freshness")
+    before = int(read(counted) or 0)
+    group["stale"] = max(group["stale"], before)
+    done = run(tool("LAND", "land.sh"), key_of(group), key_of(group), title_of(group),
+               FRESHNESS_CAP=str(before + 1 if group["stale"] < RETESTS else 0))
+    group["stale"] += max(0, int(read(counted) or 0) - before)
     said = (done.stdout.strip().splitlines() or ["land.sh said nothing"])[-1]
     say(f"{key_of(group)}: {said}")
     if "FRESHNESS CAP HIT" in done.stdout:
@@ -655,7 +703,7 @@ def keep_ready(state: dict, group: dict, finished: dict[int, str]) -> None:
     base = git("merge-base", main, f"refs/heads/{branch_of(group)}")
     if base != main and run(tool("FRESHNESS", "freshness-reverify-needed.sh"), base, main,
                             cwd=WORKTREES / key).returncode == 0:
-        if group["stale"] >= TRIES:
+        if group["stale"] >= RETESTS:
             by_hand(group, "main kept changing in ways that can affect it since its last build")
             return
         say(f"{key}: main changed since it passed, built again")
